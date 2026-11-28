@@ -826,12 +826,14 @@ class CNCMDeltaNetSidecar(nn.Module):
         donor_embed_weight: torch.Tensor,
         donor_lm_head_weight: torch.Tensor,
         ar_steps: int = 5,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        router_weight: float = 0.0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """EAGLE-3 multi-step autoregressive rollout KL on the 4-layer `CNCM-DeltaNet` state (0 donor FLOPs).
 
         Step 0 uses `h_last` directly from Phase A; steps `1..ar_steps-1` roll out on a cloned
         `584 KB` state feeding `(self_step_proj(h_prev), svd_embed(target_ids[:, m-1]))` so
         multi-step speculative drafting stays sharp without blurring token order.
+        Also optionally trains `router_gate` to predict per-token AR uncertainty (`pred_m != gold_m`).
         """
         n_steps = max(1, min(int(ar_steps), int(target_ids.shape[1])))
         w_dtype = self.self_step_proj.weight.dtype
@@ -840,6 +842,7 @@ class CNCMDeltaNetSidecar(nn.Module):
 
         step_kls: List[torch.Tensor] = []
         step_accs: List[torch.Tensor] = []
+        router_bces: List[torch.Tensor] = []
         for m in range(n_steps):
             if m > 0:
                 prev_tok = target_ids[:, m - 1 : m]
@@ -847,8 +850,9 @@ class CNCMDeltaNetSidecar(nn.Module):
                 x_m = self.fusion_norm(self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok))
                 h_cur, roll_state = self.run_phase_a_prefix(x_m, state=roll_state, return_hidden=True)
 
+            h_norm = self.final_norm(h_cur)
             logits_m = F.linear(
-                self.align_proj(self.final_norm(h_cur)).to(dtype=donor_lm_head_weight.dtype),
+                self.align_proj(h_norm).to(dtype=donor_lm_head_weight.dtype),
                 donor_lm_head_weight,
             )  # [B, 1, V]
             kl_m = sparse_topk_tail_kl_loss(
@@ -860,14 +864,19 @@ class CNCMDeltaNetSidecar(nn.Module):
             with torch.no_grad():
                 pred_m = logits_m.argmax(dim=-1)  # [B, 1]
                 gold_m = topk_idx[:, m : m + 1, 0]
-                step_accs.append((pred_m == gold_m).float().mean())
+                is_wrong = (pred_m != gold_m).float()
+                step_accs.append(1.0 - is_wrong.mean())
+            if router_weight > 0.0:
+                ex_lg = self.router_gate.predict_exact_mode_logits(h_norm)  # [B, 1]
+                router_bces.append(F.binary_cross_entropy_with_logits(ex_lg.float(), is_wrong))
 
         # Slightly higher weight on earlier draft positions (exponential decay 0.85^m)
         w = torch.tensor([0.85 ** m for m in range(n_steps)], device=h_last.device, dtype=torch.float32)
         w = w / w.sum()
         ar_kl = torch.stack(step_kls).mul(w).sum()
         ar_top1_acc = torch.stack(step_accs).mean()
-        return ar_kl, ar_top1_acc
+        ar_router_bce = torch.stack(router_bces).mean() if router_bces else h_last.new_zeros(())
+        return ar_kl, ar_top1_acc, ar_router_bce
 
     def forward_train_from_cache(
         self,
@@ -877,26 +886,66 @@ class CNCMDeltaNetSidecar(nn.Module):
         *,
         prefix_mask: Optional[torch.Tensor] = None,
         corrupt_rate: float = 0.3,
+        concept_weight: float = 1.0,
         kl_weight: float = 1.0,
         router_weight: float = 0.2,
         ar_draft_weight: float = 1.5,
         ar_draft_steps: int = 5,
         sensitive_token_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
-        """Complete zero-backprop Stage 2 training step from `OfflineDonorCache` tensors."""
+        """Complete zero-backprop Stage 2 training step from `OfflineDonorCache` tensors.
+
+        When `concept_weight == 0.0` and `kl_weight == 0.0`, skips Stage-1 encoding and Phase B
+        entirely so 100% of 4L `CNCM-DeltaNet` capacity & speed focuses on the EAGLE-3 AR drafter.
+        """
         prefix_ids = batch["prefix_ids"]
         target_ids = batch["target_ids"]
         prefix_unit_taps = batch["prefix_unit_taps"]
         topk_idx = batch["topk_idx"]
         topk_logprobs = batch["topk_logprobs"]
 
+        x_prefix = self.build_shifted_prefix_inputs(prefix_ids, prefix_unit_taps, donor_embed_weight)
+        h_prefix, prefix_state = self.run_phase_a_prefix(
+            x_prefix, state=None, attention_mask=prefix_mask, return_hidden=True
+        )
+
+        # EAGLE-3 autoregressive multi-step token drafter loss (shares 4L CNCM-DeltaNet + align_proj!)
+        run_concept_branch = (float(concept_weight) > 0.0) or (float(kl_weight) > 0.0)
+        if ar_draft_weight > 0.0:
+            ar_kl_loss, ar_top1_acc, ar_router_loss = self.forward_ar_draft_loss(
+                h_last=h_prefix[:, -1:, :],
+                prefix_state=prefix_state,
+                target_ids=target_ids,
+                topk_idx=topk_idx,
+                topk_logprobs=topk_logprobs,
+                donor_embed_weight=donor_embed_weight,
+                donor_lm_head_weight=donor_lm_head_weight,
+                ar_steps=ar_draft_steps,
+                router_weight=float(router_weight) if not run_concept_branch else 0.0,
+            )
+        else:
+            ar_kl_loss = h_prefix.new_zeros(())
+            ar_top1_acc = h_prefix.new_zeros(())
+            ar_router_loss = h_prefix.new_zeros(())
+
+        if not run_concept_branch:
+            zero = h_prefix.new_zeros(())
+            total_loss = float(ar_draft_weight) * ar_kl_loss + float(router_weight) * ar_router_loss
+            return {
+                "loss": total_loss,
+                "concept_loss": zero,
+                "kl_loss": zero,
+                "ar_kl_loss": ar_kl_loss,
+                "ar_top1_acc": ar_top1_acc,
+                "router_loss": ar_router_loss,
+                "level_losses": [],
+            }
+
         with torch.no_grad():
             target_codes = self.concept_tokenizer.encode_codes(target_ids, donor_embed_weight)
-            # Oracle predictions for router supervision
             full_s1_logits = self.concept_tokenizer.decode_codes(target_codes, donor_lm_head_weight)
             full_s1_preds = full_s1_logits.argmax(dim=-1)  # [B, L]
             teacher_top1 = topk_idx[..., 0]                 # [B, L]
-            # Per-level early-exit oracle: does partial decode [:k+1] already agree >= 90% with full decode?
             exit_targets: List[torch.Tensor] = []
             for k in range(len(target_codes)):
                 if k == len(target_codes) - 1:
@@ -908,27 +957,6 @@ class CNCMDeltaNetSidecar(nn.Module):
                     agree = (part_preds == full_s1_preds).float().mean(dim=-1)
                     exit_targets.append((agree >= 0.90).float())
 
-        x_prefix = self.build_shifted_prefix_inputs(prefix_ids, prefix_unit_taps, donor_embed_weight)
-        h_prefix, prefix_state = self.run_phase_a_prefix(
-            x_prefix, state=None, attention_mask=prefix_mask, return_hidden=True
-        )
-
-        # EAGLE-3 autoregressive multi-step token drafter loss (shares 4L CNCM-DeltaNet + align_proj!)
-        if ar_draft_weight > 0.0:
-            ar_kl_loss, ar_top1_acc = self.forward_ar_draft_loss(
-                h_last=h_prefix[:, -1:, :],
-                prefix_state=prefix_state,
-                target_ids=target_ids,
-                topk_idx=topk_idx,
-                topk_logprobs=topk_logprobs,
-                donor_embed_weight=donor_embed_weight,
-                donor_lm_head_weight=donor_lm_head_weight,
-                ar_steps=ar_draft_steps,
-            )
-        else:
-            ar_kl_loss = h_prefix.new_zeros(())
-            ar_top1_acc = h_prefix.new_zeros(())
-
         c_out = self.forward_concept_from_state(
             prefix_state=prefix_state,
             prefix_len=int(prefix_ids.shape[1]),
@@ -937,7 +965,6 @@ class CNCMDeltaNetSidecar(nn.Module):
         )
         concept_loss: torch.Tensor = c_out["concept_loss"]
 
-        # Sparse Top-K + Tail KL Distillation on finest Concept level
         h_fine = c_out["h_per_level"][-1]  # [B, L, H_sc]
         align_logits = F.linear(
             self.align_proj(h_fine).to(dtype=donor_lm_head_weight.dtype), donor_lm_head_weight
@@ -948,7 +975,6 @@ class CNCMDeltaNetSidecar(nn.Module):
             else concept_loss.new_zeros(())
         )
 
-        # Dual-Mode Router supervision (Early-Exit BCE + Inline Exact-Mode BCE)
         if router_weight > 0.0:
             exit_losses: List[torch.Tensor] = []
             for k, h_k in enumerate(c_out["h_per_level"]):
@@ -956,7 +982,6 @@ class CNCMDeltaNetSidecar(nn.Module):
                 exit_losses.append(F.binary_cross_entropy_with_logits(ex_logit.float(), exit_targets[k].float()))
             exit_bce = torch.stack(exit_losses).mean()
 
-            # Flag positions where discrete Stage-1 bottleneck disagrees with teacher OR caller-marked sensitive tokens
             need_exact = (full_s1_preds != teacher_top1) | (target_ids != full_s1_preds)
             if sensitive_token_mask is not None:
                 need_exact = need_exact | sensitive_token_mask.to(device=need_exact.device, dtype=torch.bool)
@@ -967,7 +992,7 @@ class CNCMDeltaNetSidecar(nn.Module):
             router_loss = concept_loss.new_zeros(())
 
         total_loss = (
-            concept_loss
+            float(concept_weight) * concept_loss
             + float(kl_weight) * kl_loss
             + float(ar_draft_weight) * ar_kl_loss
             + float(router_weight) * router_loss
@@ -1384,17 +1409,24 @@ class CNCMDeltaNetSidecar(nn.Module):
         prompt_ids: torch.Tensor,
         *,
         max_new_tokens: int = 64,
-        ultra_concept_level: int = 3,
+        draft_horizon: int = 6,
+        ultra_prob_ratio: float = 0.20,
         exact_router_threshold: float = 0.65,
         eos_token_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Precision-Ultra Hybrid Mode: streams confident prose via `L_ultra` Concept blocks
-        while automatically switching inline to Exact-AR whenever `router_gate` flags precision spans!
+        """Nucleus-Verified EAGLE-3 Ultra Mode (zero gibberish, fast prose + exact sensitive spans).
+
+        Drafts `draft_horizon` tokens with the 4-layer `CNCM-DeltaNet` AR drafter, runs 1 batched
+        donor verify pass, and accepts each drafted token whenever:
+          - `cand == donor_argmax` (exact), OR
+          - `router_gate` says prose is safe (`exact_prob < exact_router_threshold`) AND
+            `p_donor(cand) >= ultra_prob_ratio * p_donor_max` (high-probability valid paraphrase!).
+        Any off-distribution token is immediately rejected and replaced with the exact donor token.
         """
         if prompt_ids.shape[0] != 1:
             raise ValueError("generate_ultra_precise supports batch_size=1")
         if max_new_tokens <= 0:
-            return {"token_ids": prompt_ids, "ultra_tokens": 0, "exact_tokens": 0}
+            return {"token_ids": prompt_ids, "ultra_tokens": 0, "exact_tokens": 0, "verify_steps": 0}
 
         eos = self.cfg.eos_token_id if eos_token_id is None else int(eos_token_id)
         donor_emb_w = donor.embed_tokens.weight
@@ -1406,74 +1438,106 @@ class CNCMDeltaNetSidecar(nn.Module):
         pending_tok = pre_out["logits"][:, -1, :].float().argmax(dim=-1, keepdim=True)
         gen_tokens: List[int] = [int(pending_tok.item())]
 
+        if len(gen_tokens) >= max_new_tokens or (eos >= 0 and gen_tokens[-1] == eos):
+            return {
+                "token_ids": torch.cat([prompt_ids, pending_tok], dim=1),
+                "ultra_tokens": 0,
+                "exact_tokens": len(gen_tokens),
+                "verify_steps": 0,
+            }
+
         init_ids = torch.cat([prompt_ids, pending_tok], dim=1)
-        sc_state = self.run_phase_a_prefix(
-            self.build_shifted_prefix_inputs(init_ids, p0_taps, donor_emb_w)
+        h_init, sc_state = self.run_phase_a_prefix(
+            self.build_shifted_prefix_inputs(init_ids, p0_taps, donor_emb_w), return_hidden=True
         )
+        h_last = h_init[:, -1:, :]
 
         ultra_tokens = 0
         exact_tokens = 1
+        verify_steps = 0
+        horizon = min(self.cfg.chunk_size, max(1, int(draft_horizon)))
 
         while len(gen_tokens) < max_new_tokens:
-            if eos >= 0 and gen_tokens[-1] == eos:
-                break
             rem = max_new_tokens - len(gen_tokens)
-            cur_m = min(self.cfg.chunk_size, rem)
+            cur_m = min(horizon, rem)
 
-            draft_res = self.draft_chunk_from_state(
-                sc_state,
-                donor_head_w,
-                max_concept_level=ultra_concept_level,
-                temperature=0.0,
+            # Draft `cur_m` tokens + collect router exact-mode probabilities on each step
+            roll_state = self.snapshot_state(sc_state)
+            h_cur = h_last
+            w_dtype = self.self_step_proj.weight.dtype
+            d_ids_list: List[torch.Tensor] = []
+            router_probs: List[float] = []
+            for m in range(cur_m):
+                if m > 0:
+                    svd_tok = self.concept_tokenizer.project_tokens_svd(d_ids_list[-1], donor_emb_w).to(dtype=w_dtype)
+                    x_m = self.fusion_norm(self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok))
+                    h_cur, roll_state = self.run_phase_a_prefix(x_m, state=roll_state, return_hidden=True)
+                h_n = self.final_norm(h_cur)
+                lg_m = F.linear(self.align_proj(h_n).to(dtype=donor_head_w.dtype), donor_head_w)
+                d_ids_list.append(lg_m.float().argmax(dim=-1))
+                router_probs.append(float(torch.sigmoid(self.router_gate.predict_exact_mode_logits(h_n)).item()))
+
+            draft_ids = torch.cat(d_ids_list, dim=1)  # [1, cur_m]
+            verify_in = torch.cat([pending_tok, draft_ids], dim=1)
+            prior_kv_len = get_kv_seq_len(donor_kv)
+            v_out = donor.forward_with_taps(verify_in, past_key_values=donor_kv, use_cache=True)
+            verify_steps += 1
+            v_logits = v_out["logits"].float()
+            v_taps = v_out["unit_taps"]
+
+            n_acc = 0
+            bonus_tok: Optional[torch.Tensor] = None
+            hit_eos = False
+
+            for j in range(cur_m):
+                cand = int(draft_ids[0, j].item())
+                probs_j = F.softmax(v_logits[0, j, :], dim=-1)
+                gold = int(probs_j.argmax().item())
+                p_max = float(probs_j[gold].item())
+                p_cand = float(probs_j[cand].item())
+                strict_here = router_probs[j] >= float(exact_router_threshold)
+
+                accept = (cand == gold) or ((not strict_here) and (p_cand >= float(ultra_prob_ratio) * p_max))
+                if accept:
+                    n_acc += 1
+                    gen_tokens.append(cand)
+                    ultra_tokens += 1
+                    if eos >= 0 and cand == eos:
+                        hit_eos = True
+                        break
+                    if len(gen_tokens) >= max_new_tokens:
+                        break
+                else:
+                    bonus_tok = torch.tensor([[gold]], device=prompt_ids.device, dtype=torch.long)
+                    break
+
+            if hit_eos or len(gen_tokens) >= max_new_tokens:
+                donor_kv = truncate_kv_cache(v_out["past_key_values"], prior_kv_len + 1 + n_acc)
+                break
+
+            if bonus_tok is None:
+                bonus_tok = v_logits[:, cur_m, :].argmax(dim=-1, keepdim=True)
+
+            bonus_id = int(bonus_tok.item())
+            gen_tokens.append(bonus_id)
+            exact_tokens += 1
+
+            donor_kv = truncate_kv_cache(v_out["past_key_values"], prior_kv_len + 1 + n_acc)
+            commit_taps = v_taps[:, : n_acc + 1, :, :]
+            commit_ids = torch.cat([draft_ids[:, :n_acc], bonus_tok], dim=1) if n_acc > 0 else bonus_tok
+            h_commit, sc_state = self.commit_shifted_step(
+                commit_taps, commit_ids, sc_state, donor_emb_w, return_hidden=True
             )
-            draft_ids = draft_res["draft_ids"][:, :cur_m]
-            exact_probs = draft_res["exact_mode_probs"][0, :cur_m]
-
-            # Accept confident prose prefix up to the first router-flagged sensitive position `j_flag`
-            flagged = (exact_probs >= float(exact_router_threshold)).nonzero(as_tuple=False)
-            n_prose = int(flagged[0, 0].item()) if flagged.numel() > 0 else cur_m
-
-            if n_prose > 0:
-                prose_slice = draft_ids[:, :n_prose]
-                prose_list = prose_slice[0].tolist()
-                if eos >= 0 and eos in prose_list:
-                    eos_pos = prose_list.index(eos) + 1
-                    prose_slice = prose_slice[:, :eos_pos]
-                    prose_list = prose_list[:eos_pos]
-                    gen_tokens.extend(prose_list)
-                    ultra_tokens += len(prose_list)
-                    break
-
-                # Advance donor KV & taps in 1 batched pass over `[pending_tok, prose_slice]`
-                step_in = torch.cat([pending_tok, prose_slice], dim=1)
-                d_out = donor.forward_with_taps(step_in, past_key_values=donor_kv, use_cache=True)
-                donor_kv = d_out["past_key_values"]
-                gen_tokens.extend(prose_list)
-                ultra_tokens += len(prose_list)
-                if len(gen_tokens) >= max_new_tokens:
-                    break
-
-                # Next exact anchor token from donor's end-of-prose logit!
-                next_exact = d_out["logits"][:, -1, :].float().argmax(dim=-1, keepdim=True)
-                gen_tokens.append(int(next_exact.item()))
-                exact_tokens += 1
-
-                commit_ids = torch.cat([prose_slice, next_exact], dim=1)
-                sc_state = self.commit_shifted_step(d_out["unit_taps"], commit_ids, sc_state, donor_emb_w)
-                pending_tok = next_exact
-            else:
-                # Position 0 is flagged sensitive -> take 1 guaranteed Exact-AR step!
-                d_out = donor.forward_with_taps(pending_tok, past_key_values=donor_kv, use_cache=True)
-                donor_kv = d_out["past_key_values"]
-                next_exact = d_out["logits"][:, -1, :].float().argmax(dim=-1, keepdim=True)
-                gen_tokens.append(int(next_exact.item()))
-                exact_tokens += 1
-                sc_state = self.commit_shifted_step(d_out["unit_taps"], next_exact, sc_state, donor_emb_w)
-                pending_tok = next_exact
+            h_last = h_commit[:, -1:, :]
+            pending_tok = bonus_tok
+            if eos >= 0 and bonus_id == eos:
+                break
 
         gen_tensor = torch.tensor([gen_tokens[:max_new_tokens]], device=prompt_ids.device, dtype=torch.long)
         return {
             "token_ids": torch.cat([prompt_ids, gen_tensor], dim=1),
             "ultra_tokens": ultra_tokens,
             "exact_tokens": exact_tokens,
+            "verify_steps": verify_steps,
+            "sidecar_state_bytes": self.state_nbytes(sc_state),
         }

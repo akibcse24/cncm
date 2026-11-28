@@ -74,12 +74,14 @@ def _load_or_build_token_sequences(
     args: argparse.Namespace,
     vocab_size: int,
     seq_len: int,
+    *,
+    round_idx: int = 0,
+    stream_iters: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
-    """Load `[N, seq_len]` token sequences from `--tokens-bin`, HF streaming, or deterministic fallback."""
+    """Load `[N, seq_len]` token sequences from `--tokens-bin`, continuous HF streaming, or smoke fallback."""
     n_seqs = int(args.cache_seqs)
     if args.smoke:
-        rng = np.random.default_rng(int(args.seed))
-        # Structured repeating + arithmetic-like motifs so smoke test verifies real learning signal
+        rng = np.random.default_rng(int(args.seed) + round_idx * 1009)
         base = rng.integers(4, max(8, vocab_size), size=(max(4, n_seqs // 2), seq_len), dtype=np.int32)
         tiled = np.concatenate([base, base], axis=0)[:n_seqs]
         return tiled
@@ -92,13 +94,12 @@ def _load_or_build_token_sequences(
         raw = np.fromfile(bin_path, dtype=item_dtype)
         usable = (raw.size // seq_len) * seq_len
         if usable < seq_len:
-            # Tile small local dev memmaps cleanly if shorter than requested `n_seqs * seq_len`
             reps = math.ceil(float(n_seqs * seq_len) / float(max(1, raw.size)))
             raw = np.tile(raw, reps)
             usable = (raw.size // seq_len) * seq_len
         seqs = raw[:usable].reshape(-1, seq_len)
         if seqs.shape[0] > n_seqs:
-            rng = np.random.default_rng(int(args.seed))
+            rng = np.random.default_rng(int(args.seed) + round_idx * 1009)
             pick = rng.choice(seqs.shape[0], size=n_seqs, replace=False)
             seqs = seqs[np.sort(pick)]
         elif seqs.shape[0] < n_seqs:
@@ -106,28 +107,36 @@ def _load_or_build_token_sequences(
             seqs = np.tile(seqs, (reps, 1))[:n_seqs]
         return np.clip(seqs.astype(np.int32), 0, vocab_size - 1)
 
-    # Online HF streaming corpus fallback (50% ChatML smol-smoltalk + 50% Cosmopedia-v2 for chat + prose generalization)
+    # Continuous multi-round HF streaming (50% ChatML smol-smoltalk + 50% Cosmopedia-v2)
     from datasets import load_dataset  # type: ignore[import-not-found]
     from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
     from tokenizers import Tokenizer  # type: ignore[import-not-found]
 
-    tok_path = (
-        Path(args.tokenizer)
-        if args.tokenizer and Path(args.tokenizer).exists()
-        else Path(hf_hub_download(repo_id=str(args.donor), filename="tokenizer.json"))
-    )
-    tok = Tokenizer.from_file(str(tok_path))
+    state = stream_iters if stream_iters is not None else {}
+    if "tok" not in state:
+        tok_path = (
+            Path(args.tokenizer)
+            if args.tokenizer and Path(args.tokenizer).exists()
+            else Path(hf_hub_download(repo_id=str(args.donor), filename="tokenizer.json"))
+        )
+        state["tok"] = Tokenizer.from_file(str(tok_path))
+    tok = state["tok"]
+
     needed_tokens = n_seqs * seq_len
     chat_target = needed_tokens // 2
     collected_chat: List[int] = []
     collected_prose: List[int] = []
 
     try:
-        ds_chat = load_dataset("HuggingFaceTB/smol-smoltalk", split="train", streaming=True)
-        for row in ds_chat:
+        if "chat_it" not in state:
+            state["chat_it"] = iter(load_dataset("HuggingFaceTB/smol-smoltalk", split="train", streaming=True))
+        while len(collected_chat) < chat_target:
+            try:
+                row = next(state["chat_it"])
+            except StopIteration:
+                state["chat_it"] = iter(load_dataset("HuggingFaceTB/smol-smoltalk", split="train", streaming=True))
+                row = next(state["chat_it"])
             msgs = row.get("messages") or []
-            if not msgs:
-                continue
             parts: List[str] = []
             for m in msgs:
                 role = m.get("role", "user")
@@ -136,24 +145,25 @@ def _load_or_build_token_sequences(
                     parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
             if parts:
                 collected_chat.extend(tok.encode("".join(parts)).ids)
-                if len(collected_chat) >= chat_target:
-                    break
-        print(f"      [DATA] Streamed {len(collected_chat):,} ChatML tokens from smol-smoltalk", flush=True)
+        print(f"      [DATA R{round_idx}] Streamed {len(collected_chat):,} ChatML tokens from smol-smoltalk", flush=True)
     except Exception as exc:
         print(f"      [DATA WARN] smol-smoltalk unavailable ({exc}); filling from cosmopedia-v2", flush=True)
 
     prose_needed = max(0, needed_tokens - len(collected_chat))
     if prose_needed > 0:
-        ds_prose = load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True)
-        for row in ds_prose:
+        if "prose_it" not in state:
+            state["prose_it"] = iter(load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True))
+        while len(collected_prose) < prose_needed:
+            try:
+                row = next(state["prose_it"])
+            except StopIteration:
+                state["prose_it"] = iter(load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True))
+                row = next(state["prose_it"])
             txt = row.get("text", "")
             if txt:
                 collected_prose.extend(tok.encode(txt).ids)
-                if len(collected_prose) >= prose_needed:
-                    break
-        print(f"      [DATA] Streamed {len(collected_prose):,} prose tokens from cosmopedia-v2", flush=True)
+        print(f"      [DATA R{round_idx}] Streamed {len(collected_prose):,} prose tokens from cosmopedia-v2", flush=True)
 
-    # Interleave chat and prose sequences so train & held-out val splits both contain ChatML + prose!
     n_chat = min(n_seqs, len(collected_chat) // seq_len)
     n_prose = n_seqs - n_chat
     seqs_list: List[np.ndarray] = []
@@ -162,7 +172,7 @@ def _load_or_build_token_sequences(
     if n_prose > 0:
         seqs_list.append(np.asarray(collected_prose[: n_prose * seq_len], dtype=np.int32).reshape(n_prose, seq_len))
     arr = np.concatenate(seqs_list, axis=0)
-    rng = np.random.default_rng(int(args.seed))
+    rng = np.random.default_rng(int(args.seed) + round_idx * 1009)
     rng.shuffle(arr, axis=0)
     return np.clip(arr[:n_seqs], 0, vocab_size - 1)
 
@@ -229,203 +239,258 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     seq_len = int(args.prefix_len) + sc_cfg.chunk_size
-    sequences = _load_or_build_token_sequences(args, donor.cfg.vocab_size, seq_len)
+    stream_state: Dict[str, Any] = {}
+    sequences = _load_or_build_token_sequences(args, donor.cfg.vocab_size, seq_len, round_idx=0, stream_iters=stream_state)
 
-    # Train Stage 1 on flat `chunk_size` slices from `sequences`
-    all_chunks = torch.from_numpy(sequences.reshape(-1, sc_cfg.chunk_size).astype(np.int64))
-    s1_tok.train(True)
-    opt_s1 = torch.optim.AdamW(s1_tok.parameters(), lr=float(args.stage1_lr), weight_decay=0.01)
-    s1_warmup = max(1, int(args.stage1_steps) // 10)
+    # Train Stage 1 only if `--stage1-steps > 0` (skipped in pure EAGLE-3 AR-focused V4 runs!)
     s1_metrics: Dict[str, float] = {}
-
-    for step in range(int(args.stage1_steps)):
-        lr_now = _cosine_lr(step, int(args.stage1_steps), float(args.stage1_lr), s1_warmup)
-        for pg in opt_s1.param_groups:
-            pg["lr"] = lr_now
-        idx = torch.randint(0, all_chunks.shape[0], (min(int(args.stage1_batch_size), all_chunks.shape[0]),))
-        batch_chunks = all_chunks[idx].to(device)
-
-        opt_s1.zero_grad(set_to_none=True)
-        out_s1 = s1_tok.forward_stage1(
-            batch_chunks, donor_emb_f32, donor_head_f32, apply_fine_drop=True
-        )
-        out_s1["loss"].backward()
-        torch.nn.utils.clip_grad_norm_(s1_tok.parameters(), 1.0)
-        opt_s1.step()
-
-        if step == 0 or (step + 1) == int(args.stage1_steps) or (step + 1) % max(1, int(args.log_every)) == 0:
-            s1_metrics = {
-                "recon_loss": round(float(out_s1["recon_loss"].item()), 4),
-                "recon_acc": round(float(out_s1["recon_acc"].item()), 4),
-                "active_code_ratio": round(float(out_s1["active_code_ratio"].item()), 4),
-            }
-            print(f"      [Stage 1] step {step + 1}/{args.stage1_steps} | {s1_metrics}", flush=True)
-
-    del opt_s1, all_chunks
-    gc.collect()
-
-    # ------------------------------------------------------------------
-    # Stage 2A: Build (or Reuse) Offline Multi-Layer Hidden + Top-K Cache
-    # ------------------------------------------------------------------
-    meta_file = cache_dir / "cache_meta.json"
-    reuse_ok = False
-    if meta_file.exists() and not args.rebuild_cache:
-        existing_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        reuse_ok = (
-            existing_meta.get("prefix_len") == int(args.prefix_len)
-            and existing_meta.get("chunk_size") == sc_cfg.chunk_size
-            and existing_meta.get("hidden_size") == donor.cfg.hidden_size
-        )
-
-    if reuse_ok:
-        print(f"[3/6] Reusing existing offline donor cache at {cache_dir}...", flush=True)
-        cache = OfflineDonorCache(cache_dir)
+    if int(args.stage1_steps) > 0:
+        all_chunks = torch.from_numpy(sequences.reshape(-1, sc_cfg.chunk_size).astype(np.int64))
+        s1_tok.train(True)
+        opt_s1 = torch.optim.AdamW(s1_tok.parameters(), lr=float(args.stage1_lr), weight_decay=0.01)
+        s1_warmup = max(1, int(args.stage1_steps) // 10)
+        for step in range(int(args.stage1_steps)):
+            lr_now = _cosine_lr(step, int(args.stage1_steps), float(args.stage1_lr), s1_warmup)
+            for pg in opt_s1.param_groups:
+                pg["lr"] = lr_now
+            idx = torch.randint(0, all_chunks.shape[0], (min(int(args.stage1_batch_size), all_chunks.shape[0]),))
+            batch_chunks = all_chunks[idx].to(device)
+            opt_s1.zero_grad(set_to_none=True)
+            out_s1 = s1_tok.forward_stage1(batch_chunks, donor_emb_f32, donor_head_f32, apply_fine_drop=True)
+            out_s1["loss"].backward()
+            torch.nn.utils.clip_grad_norm_(s1_tok.parameters(), 1.0)
+            opt_s1.step()
+            if step == 0 or (step + 1) == int(args.stage1_steps) or (step + 1) % max(1, int(args.log_every)) == 0:
+                s1_metrics = {
+                    "recon_loss": round(float(out_s1["recon_loss"].item()), 4),
+                    "recon_acc": round(float(out_s1["recon_acc"].item()), 4),
+                    "active_code_ratio": round(float(out_s1["active_code_ratio"].item()), 4),
+                }
+                print(f"      [Stage 1] step {step + 1}/{args.stage1_steps} | {s1_metrics}", flush=True)
+        del opt_s1, all_chunks
+        gc.collect()
     else:
-        print(
-            f"[3/6] Building offline donor cache ({sequences.shape[0]} seqs x {seq_len} tok, "
-            f"top_k={args.top_k}) -> {cache_dir}...",
-            flush=True,
-        )
-        cache = OfflineDonorCache.build(
-            donor,
-            sequences,
-            cache_dir,
-            prefix_len=int(args.prefix_len),
-            chunk_size=sc_cfg.chunk_size,
-            top_k=int(args.top_k),
-            batch_size=int(args.cache_batch_size),
-        )
-
-    # Free donor transformer blocks from GPU during Stage 2 if memory is tight (zero donor passes needed!)
-    donor_cpu = donor.to("cpu")
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+        print("      [Stage 1] Skipped (--stage1-steps=0; using deterministic SVD basis for AR-focused V4)", flush=True)
 
     # ------------------------------------------------------------------
-    # Stage 2B: Build Sidecar + Closed-Form Step-0 Ridge Warm-Start
+    # Stage 2: Multi-Round Streaming Cache + Time-Guarded Zero-Backprop Training
     # ------------------------------------------------------------------
+    n_rounds = max(1, int(args.cache_rounds))
+    limit_sec = float(args.limit_hours) * 3600.0 if float(args.limit_hours) > 0.0 else float("inf")
+    val_cache_dir = cache_dir.parent / (cache_dir.name + "_val")
+
+    # Reserve locked held-out validation sequences from Round 0
+    n_val_seqs = min(max(4, sequences.shape[0] // 20), 512) if sequences.shape[0] >= 16 else 0
+    val_seqs = sequences[-n_val_seqs:].copy() if n_val_seqs > 0 else sequences[:1].copy()
+    train_seqs_r0 = sequences[:-n_val_seqs] if n_val_seqs > 0 else sequences
+
+    print(
+        f"[3/6] Building locked held-out val cache ({val_seqs.shape[0]} seqs) & Round 0 train cache ({train_seqs_r0.shape[0]} seqs)...",
+        flush=True,
+    )
+    val_cache = OfflineDonorCache.build(
+        donor, val_seqs, val_cache_dir,
+        prefix_len=int(args.prefix_len), chunk_size=sc_cfg.chunk_size,
+        top_k=int(args.top_k), batch_size=int(args.cache_batch_size),
+    )
+    cache = OfflineDonorCache.build(
+        donor, train_seqs_r0, cache_dir,
+        prefix_len=int(args.prefix_len), chunk_size=sc_cfg.chunk_size,
+        top_k=int(args.top_k), batch_size=int(args.cache_batch_size),
+    )
+
     sidecar = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=s1_tok).to(device)
     sidecar.freeze_concept_tokenizer()
     param_counts = sidecar.count_parameters()
     print(f"[4/6] Initialized 4-Layer CNCM-DeltaNet Sidecar: {param_counts}", flush=True)
 
-    warm_batches: List[Dict[str, torch.Tensor]] = []
-    n_warm = min(len(cache), max(int(args.batch_size), int(args.ridge_samples)))
     bsz = min(int(args.batch_size), len(cache))
-    for s_idx in range(0, n_warm, bsz):
-        e_idx = min(n_warm, s_idx + bsz)
-        warm_batches.append(cache.get_batch(range(s_idx, e_idx), device=device))
+    ridge_stats: Dict[str, float] = {}
+    if float(args.concept_weight) > 0.0:
+        warm_batches: List[Dict[str, torch.Tensor]] = []
+        n_warm = min(len(cache), max(bsz, int(args.ridge_samples)))
+        for s_idx in range(0, n_warm, bsz):
+            warm_batches.append(cache.get_batch(range(s_idx, min(n_warm, s_idx + bsz)), device=device))
+        ridge_stats = sidecar.ridge_warmstart_concept_head(
+            warm_batches, donor_emb_f32, ridge_lambda=float(args.ridge_lambda)
+        )
+        print(f"      [Ridge Warm-Start] {ridge_stats}", flush=True)
+        del warm_batches
 
-    ridge_stats = sidecar.ridge_warmstart_concept_head(
-        warm_batches, donor_emb_f32, ridge_lambda=float(args.ridge_lambda)
-    )
-    print(f"      [Ridge Warm-Start] {ridge_stats}", flush=True)
-    del warm_batches
-
-    # ------------------------------------------------------------------
-    # Stage 2C: Zero-Backprop Sidecar + Dual-Mode Router Training (with Variable Prefix & Held-Out Val)
-    # ------------------------------------------------------------------
-    n_total = len(cache)
-    n_val = min(max(4, n_total // 20), 512) if n_total >= 16 else 0
-    n_train = max(1, n_total - n_val)
+    total_planned_steps = int(args.stage2_steps) * n_rounds
     var_p_min = max(4, min(int(args.var_prefix_min), int(args.prefix_len)))
     print(
-        f"[5/6] Training Sidecar from offline cache ({args.stage2_steps} steps, 0 donor FLOPs | "
-        f"train={n_train}, val={n_val}, var_prefix=[{var_p_min}..{args.prefix_len}])...",
+        f"[5/6] Training Sidecar ({n_rounds} rounds x {args.stage2_steps} steps = {total_planned_steps:,} max steps | "
+        f"limit={args.limit_hours}h | concept_w={args.concept_weight} ar_w={args.ar_draft_weight} ar_steps={args.ar_draft_steps})...",
         flush=True,
     )
-    sidecar.train(True)
     opt_s2 = torch.optim.AdamW(
         sidecar.sidecar_trainable_parameters(),
         lr=float(args.stage2_lr),
-        weight_decay=0.01,
+        weight_decay=float(args.weight_decay),
     )
-    s2_warmup = max(1, int(args.stage2_steps) // 10)
+    s2_warmup = max(1, min(500, total_planned_steps // 10))
     rng = np.random.default_rng(int(args.seed) + 99)
     s2_metrics: Dict[str, float] = {}
     val_metrics: Dict[str, float] = {}
+    best_val_ar_acc = -1.0
+    best_sd_cpu: Optional[Dict[str, torch.Tensor]] = None
+    last_exported_val_acc = -1.0
+    gguf_path = out_dir / f"{donor.cfg.arch}_L{sc_cfg.chunk_size}.sidecar.gguf"
+    pt_path = out_dir / f"{donor.cfg.arch}_L{sc_cfg.chunk_size}.sidecar.pt"
+    global_step = 0
+    rounds_completed = 0
+    time_guard_hit = False
 
-    for step in range(int(args.stage2_steps)):
-        lr_now = _cosine_lr(step, int(args.stage2_steps), float(args.stage2_lr), s2_warmup)
-        for pg in opt_s2.param_groups:
-            pg["lr"] = lr_now
+    for r_idx in range(n_rounds):
+        if r_idx > 0:
+            if (time.time() - t0) >= limit_sec:
+                time_guard_hit = True
+                break
+            cache.close()
+            new_seqs = _load_or_build_token_sequences(
+                args, donor.cfg.vocab_size, seq_len, round_idx=r_idx, stream_iters=stream_state
+            )
+            donor = donor.to(device).freeze_all()
+            cache = OfflineDonorCache.build(
+                donor, new_seqs, cache_dir,
+                prefix_len=int(args.prefix_len), chunk_size=sc_cfg.chunk_size,
+                top_k=int(args.top_k), batch_size=int(args.cache_batch_size),
+            )
+            del new_seqs
 
-        b_indices = rng.integers(0, n_train, size=min(bsz, n_train))
-        batch = cache.get_batch(b_indices, device=device)
+        # Offload donor from GPU during zero-backprop Stage 2 round
+        donor = donor.to("cpu")
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        # Variable prefix length training (50% random trailing prefix in [var_p_min..prefix_len])
-        # so short ChatML prompts (10-30 tok) are 100% in-distribution for S_prefix!
-        if var_p_min < int(args.prefix_len) and float(rng.random()) < 0.5:
-            k_keep = int(rng.integers(var_p_min, int(args.prefix_len) + 1))
-            batch = {
-                "prefix_ids": batch["prefix_ids"][:, -k_keep:],
-                "target_ids": batch["target_ids"],
-                "prefix_unit_taps": batch["prefix_unit_taps"][:, -k_keep:],
-                "topk_idx": batch["topk_idx"],
-                "topk_logprobs": batch["topk_logprobs"],
-            }
+        sidecar.train(True)
+        n_train = len(cache)
+        for local_step in range(int(args.stage2_steps)):
+            if (time.time() - t0) >= limit_sec:
+                time_guard_hit = True
+                break
 
-        opt_s2.zero_grad(set_to_none=True)
-        out_s2 = sidecar.forward_train_from_cache(
-            batch,
-            donor_emb_f32,
-            donor_head_f32,
-            corrupt_rate=float(args.corrupt_rate),
-            kl_weight=float(args.kl_weight),
-            router_weight=float(args.router_weight),
-        )
-        out_s2["loss"].backward()
-        torch.nn.utils.clip_grad_norm_(sidecar.sidecar_trainable_parameters(), 1.0)
-        opt_s2.step()
+            lr_now = _cosine_lr(global_step, total_planned_steps, float(args.stage2_lr), s2_warmup)
+            for pg in opt_s2.param_groups:
+                pg["lr"] = lr_now
 
-        if step == 0 or (step + 1) == int(args.stage2_steps) or (step + 1) % max(1, int(args.log_every)) == 0:
-            s2_metrics = {
-                "loss": round(float(out_s2["loss"].item()), 4),
-                "concept": round(float(out_s2["concept_loss"].item()), 4),
-                "kl": round(float(out_s2["kl_loss"].item()), 4),
-                "ar_kl": round(float(out_s2["ar_kl_loss"].item()), 4),
-                "ar_acc": round(float(out_s2["ar_top1_acc"].item()), 4),
-                "router": round(float(out_s2["router_loss"].item()), 4),
-            }
-            val_str = ""
-            if n_val > 0 and ((step + 1) == int(args.stage2_steps) or (step + 1) % max(1, int(args.log_every) * 2) == 0):
-                sidecar.eval()
-                with torch.no_grad():
-                    v_idx = np.arange(n_train, min(n_total, n_train + min(bsz, n_val)))
-                    v_out = sidecar.forward_train_from_cache(
-                        cache.get_batch(v_idx, device=device),
-                        donor_emb_f32,
-                        donor_head_f32,
-                        corrupt_rate=0.0,
-                        kl_weight=float(args.kl_weight),
-                        router_weight=float(args.router_weight),
-                    )
-                    val_metrics = {
-                        "val_concept": round(float(v_out["concept_loss"].item()), 4),
-                        "val_kl": round(float(v_out["kl_loss"].item()), 4),
-                        "val_ar_kl": round(float(v_out["ar_kl_loss"].item()), 4),
-                        "val_ar_acc": round(float(v_out["ar_top1_acc"].item()), 4),
-                    }
-                    val_str = f" | {val_metrics}"
-                sidecar.train(True)
-            print(f"      [Stage 2] step {step + 1}/{args.stage2_steps} | {s2_metrics}{val_str}", flush=True)
+            b_indices = rng.integers(0, n_train, size=min(bsz, n_train))
+            batch = cache.get_batch(b_indices, device=device)
 
+            if var_p_min < int(args.prefix_len) and float(rng.random()) < 0.5:
+                k_keep = int(rng.integers(var_p_min, int(args.prefix_len) + 1))
+                batch = {
+                    "prefix_ids": batch["prefix_ids"][:, -k_keep:],
+                    "target_ids": batch["target_ids"],
+                    "prefix_unit_taps": batch["prefix_unit_taps"][:, -k_keep:],
+                    "topk_idx": batch["topk_idx"],
+                    "topk_logprobs": batch["topk_logprobs"],
+                }
+
+            opt_s2.zero_grad(set_to_none=True)
+            out_s2 = sidecar.forward_train_from_cache(
+                batch,
+                donor_emb_f32,
+                donor_head_f32,
+                corrupt_rate=float(args.corrupt_rate),
+                concept_weight=float(args.concept_weight),
+                kl_weight=float(args.kl_weight),
+                router_weight=float(args.router_weight),
+                ar_draft_weight=float(args.ar_draft_weight),
+                ar_draft_steps=int(args.ar_draft_steps),
+            )
+            out_s2["loss"].backward()
+            torch.nn.utils.clip_grad_norm_(sidecar.sidecar_trainable_parameters(), 1.0)
+            opt_s2.step()
+            global_step += 1
+
+            is_log = (
+                global_step == 1
+                or (local_step + 1) == int(args.stage2_steps)
+                or global_step % max(1, int(args.log_every)) == 0
+            )
+            if is_log:
+                s2_metrics = {
+                    "round": r_idx,
+                    "step": global_step,
+                    "loss": round(float(out_s2["loss"].item()), 4),
+                    "concept": round(float(out_s2["concept_loss"].item()), 4),
+                    "ar_kl": round(float(out_s2["ar_kl_loss"].item()), 4),
+                    "ar_acc": round(float(out_s2["ar_top1_acc"].item()), 4),
+                    "router": round(float(out_s2["router_loss"].item()), 4),
+                }
+                val_str = ""
+                if (local_step + 1) == int(args.stage2_steps) or global_step % max(1, int(args.log_every) * 2) == 0:
+                    sidecar.eval()
+                    with torch.no_grad():
+                        v_kls, v_accs, v_con = [], [], []
+                        for vs in range(0, len(val_cache), min(bsz, len(val_cache))):
+                            ve = min(len(val_cache), vs + min(bsz, len(val_cache)))
+                            vo = sidecar.forward_train_from_cache(
+                                val_cache.get_batch(range(vs, ve), device=device),
+                                donor_emb_f32,
+                                donor_head_f32,
+                                corrupt_rate=0.0,
+                                concept_weight=float(args.concept_weight),
+                                kl_weight=float(args.kl_weight),
+                                router_weight=float(args.router_weight),
+                                ar_draft_weight=float(args.ar_draft_weight),
+                                ar_draft_steps=int(args.ar_draft_steps),
+                            )
+                            v_kls.append(float(vo["ar_kl_loss"].item()))
+                            v_accs.append(float(vo["ar_top1_acc"].item()))
+                            v_con.append(float(vo["concept_loss"].item()))
+                        cur_val_acc = sum(v_accs) / max(1, len(v_accs))
+                        val_metrics = {
+                            "val_ar_kl": round(sum(v_kls) / max(1, len(v_kls)), 4),
+                            "val_ar_acc": round(cur_val_acc, 4),
+                            "val_concept": round(sum(v_con) / max(1, len(v_con)), 4),
+                            "elapsed_h": round((time.time() - t0) / 3600.0, 2),
+                        }
+                        if cur_val_acc >= best_val_ar_acc:
+                            best_val_ar_acc = cur_val_acc
+                            best_sd_cpu = {k: v.detach().cpu().clone() for k, v in sidecar.state_dict().items()}
+                        val_str = f" | {val_metrics}"
+                    sidecar.train(True)
+                print(f"      [Stage 2 R{r_idx}] step {global_step}/{total_planned_steps} | {s2_metrics}{val_str}", flush=True)
+
+        rounds_completed = r_idx + 1
+        # Preemption-proof periodic `.sidecar.gguf` save whenever validation accuracy improves!
+        if best_sd_cpu is not None and best_val_ar_acc > last_exported_val_acc and n_rounds > 1:
+            cur_sd = {k: v.detach().clone() for k, v in sidecar.state_dict().items()}
+            sidecar.load_state_dict(best_sd_cpu, strict=True)
+            tmp_gguf = gguf_path.with_suffix(".gguf.tmp")
+            export_sidecar_gguf(sidecar, tmp_gguf, quant=args.quant)
+            tmp_gguf.replace(gguf_path)
+            sidecar.load_state_dict(cur_sd, strict=True)
+            del cur_sd
+            last_exported_val_acc = best_val_ar_acc
+            print(f"      [CHECKPOINT] Saved best `.sidecar.gguf` (val_ar_acc={best_val_ar_acc:.4f}) -> {gguf_path.name}", flush=True)
+
+        if time_guard_hit:
+            print(f"      [TIME GUARD] Reached {args.limit_hours}h limit cleanly at step {global_step} (round {r_idx}).", flush=True)
+            break
+
+    if best_sd_cpu is not None:
+        sidecar.load_state_dict(best_sd_cpu, strict=True)
+        print(f"      [BEST RESTORED] Loaded best validation checkpoint (val_ar_acc={best_val_ar_acc:.4f})", flush=True)
+
+    donor_cpu = donor.to("cpu")
     sidecar.eval()
     cache.close()
+    val_cache.close()
 
     # ------------------------------------------------------------------
     # Stage 3: Export `.sidecar.gguf` + Verify 100%-Lossless Speculative Parity
     # ------------------------------------------------------------------
-    gguf_path = out_dir / f"{donor.cfg.arch}_L{sc_cfg.chunk_size}.sidecar.gguf"
-    pt_path = out_dir / f"{donor.cfg.arch}_L{sc_cfg.chunk_size}.sidecar.pt"
     torch.save({"config": sc_cfg.to_dict(), "state_dict": sidecar.cpu().state_dict()}, pt_path)
 
     gguf_info = export_sidecar_gguf(sidecar, gguf_path, quant=args.quant)
     reloaded_sidecar = load_sidecar_gguf(gguf_path, device="cpu")
 
-    # Verify lossless greedy equivalence on a HELD-OUT validation prompt (`sequences[-1]`)!
-    eval_row = max(0, int(sequences.shape[0]) - 1)
-    prompt_sample = torch.from_numpy(sequences[eval_row : eval_row + 1, : min(24, int(args.prefix_len))].astype(np.int64))
+    # Verify lossless greedy equivalence on a HELD-OUT validation prompt (`val_seqs[-1]`)!
+    prompt_sample = torch.from_numpy(val_seqs[-1:, : min(24, int(args.prefix_len))].astype(np.int64))
     eval_new = min(24, sc_cfg.chunk_size * 2)
     exact_ids = donor_cpu.generate_exact(prompt_sample, max_new_tokens=eval_new, temperature=0.0, eos_token_id=-1)
     spec_res = reloaded_sidecar.generate_speculative_lossless(
@@ -460,6 +525,12 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
         "ridge_warmstart": ridge_stats,
         "stage2_final": s2_metrics,
         "stage2_val_final": val_metrics,
+        "training_summary": {
+            "rounds_completed": rounds_completed,
+            "global_step": global_step,
+            "best_val_ar_acc": round(best_val_ar_acc, 4) if best_val_ar_acc >= 0.0 else None,
+            "time_guard_hit": time_guard_hit,
+        },
         "gguf_export": gguf_info,
         "lossless_speculative_eval": {
             "bit_exact_greedy_match": lossless_exact_match,
@@ -472,6 +543,7 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
         "ultra_precise_eval": {
             "ultra_tokens": ultra_res["ultra_tokens"],
             "exact_tokens": ultra_res["exact_tokens"],
+            "verify_steps": ultra_res["verify_steps"],
         },
         "elapsed_sec": elapsed,
     }
@@ -504,18 +576,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--d-vq", type=int, default=0, help="SVD Stage 1 latent dim (0 = auto 256 / donor-scaled)")
     ap.add_argument("--top-k", type=int, default=16, help="Cached teacher Top-K logits per target position")
 
-    ap.add_argument("--cache-seqs", type=int, default=4096, help="Number of sequences to cache from frozen donor")
-    ap.add_argument("--cache-batch-size", type=int, default=8, help="Batch size during one-time donor cache build")
-    ap.add_argument("--stage1-steps", type=int, default=350, help="Stage 1 SVD-FSQ training steps")
+    ap.add_argument("--cache-seqs", type=int, default=4096, help="Number of sequences per cache round")
+    ap.add_argument("--cache-rounds", type=int, default=1, help="Number of fresh streaming cache rounds (multi-hour zero-overfit)")
+    ap.add_argument("--limit-hours", type=float, default=0.0, help="Graceful time guard in hours (0 = unlimited; use 11.2 on Kaggle 12h T4)")
+    ap.add_argument("--cache-batch-size", type=int, default=8, help="Batch size during donor cache build")
+    ap.add_argument("--stage1-steps", type=int, default=350, help="Stage 1 SVD-FSQ training steps (0 to skip in pure AR mode)")
     ap.add_argument("--stage1-batch-size", type=int, default=32, help="Stage 1 batch size")
     ap.add_argument("--stage1-lr", type=float, default=2e-3, help="Stage 1 peak learning rate")
     ap.add_argument("--ridge-samples", type=int, default=512, help="Cached samples used for Step-0 Ridge warm-start")
     ap.add_argument("--ridge-lambda", type=float, default=1e-2, help="Tikhonov regularization for Ridge warm-start")
-    ap.add_argument("--stage2-steps", type=int, default=1200, help="Zero-backprop Sidecar training steps")
+    ap.add_argument("--stage2-steps", type=int, default=1200, help="Stage 2 training steps per cache round")
     ap.add_argument("--batch-size", type=int, default=16, help="Stage 2 batch size")
     ap.add_argument("--stage2-lr", type=float, default=1e-3, help="Stage 2 peak learning rate")
+    ap.add_argument("--weight-decay", type=float, default=0.05, help="AdamW weight decay")
     ap.add_argument("--corrupt-rate", type=float, default=0.30, help="Conditioning code corruption rate")
-    ap.add_argument("--kl-weight", type=float, default=1.0, help="Sparse Top-K + Tail KL distillation weight")
+    ap.add_argument("--concept-weight", type=float, default=1.0, help="Concept FSQ loss weight (0.0 for pure AR-focused V4)")
+    ap.add_argument("--kl-weight", type=float, default=1.0, help="Concept finest-level KL weight")
+    ap.add_argument("--ar-draft-weight", type=float, default=1.5, help="EAGLE-3 multi-step AR drafter KL weight")
+    ap.add_argument("--ar-draft-steps", type=int, default=5, help="EAGLE-3 AR rollout steps during training")
     ap.add_argument("--router-weight", type=float, default=0.2, help="Learned Dual-Mode Router BCE loss weight")
 
     ap.add_argument("--quant", type=str, default="q8_0", choices=["q4_0", "q8_0", "f16", "f32"], help="GGUF export quantization")

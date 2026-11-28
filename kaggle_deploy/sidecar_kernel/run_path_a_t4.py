@@ -94,10 +94,10 @@ def main() -> None:
         except Exception:
             pass
 
-    # V2 Generalization Profile (~25-30 min on Free T4, ~13.6 MB `.sidecar.gguf` output):
-    # - 50% ChatML (smol-smoltalk) + 50% Cosmopedia-v2
-    # - 24,576 unique sequences (23,348 train + 512 held-out val; ~8.4 GB in /tmp)
-    # - Variable prefix length [8..64] + L=16 chunk horizon + 1,500 Stage-1 steps (>92% recon)
+    # V4 12-Hour Full Precision-Ultra Free T4 Profile (11.2h clean time guard, ~13.0 MB `.sidecar.gguf`):
+    # - 100% capacity focused on 6-step EAGLE-3 AR Drafter + Uncertainty Router (`concept_weight=0.0`)
+    # - Continuous multi-round fresh streaming (up to 48 rounds x 24,576 unique ChatML+Prose seqs = ~94M tok!)
+    # - 1,500 steps (~2 epochs) per round -> zero cache overfitting, locked 512-seq held-out val + best-val restore
     cmd = [
         sys.executable,
         str(work_src / "universal_surgery.py"),
@@ -106,12 +106,20 @@ def main() -> None:
         "--prefix-len", "64",
         "--var-prefix-min", "8",
         "--cache-seqs", "24576",
+        "--cache-rounds", "48",
+        "--limit-hours", "11.2",
         "--cache-batch-size", "64",
-        "--stage1-steps", "1500",
-        "--stage1-batch-size", "64",
-        "--ridge-samples", "2048",
-        "--stage2-steps", "3000",
+        "--stage1-steps", "0",
+        "--stage2-steps", "1500",
         "--batch-size", "32",
+        "--stage2-lr", "1.2e-3",
+        "--weight-decay", "0.05",
+        "--concept-weight", "0.0",
+        "--kl-weight", "0.0",
+        "--ar-draft-weight", "1.0",
+        "--ar-draft-steps", "6",
+        "--router-weight", "0.15",
+        "--log-every", "250",
         "--quant", "q4_0",
         "--cache-dir", str(tmp_cache),
         "--out-dir", str(out_dir),
