@@ -1015,3 +1015,139 @@ class OfflineDonorCache:
         }
         (out_dir / "cache_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return cls(out_dir)
+
+
+class InMemoryDonorCache:
+    """Zero-I/O GPU-resident donor cache for high-VRAM accelerators (e.g. 80 GB H100).
+
+    Drop-in replacement for `OfflineDonorCache` that keeps `tokens`, `unit_taps`, `topk_idx`,
+    and `topk_logprobs` directly in GPU VRAM (zero disk writes, zero CPU/PCIe gather stalls).
+    """
+
+    def __init__(
+        self,
+        tokens: torch.Tensor,
+        taps: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_lp: torch.Tensor,
+        *,
+        prefix_len: int,
+        chunk_size: int,
+    ) -> None:
+        self.tokens = tokens
+        self.taps = taps
+        self.topk_idx = topk_idx
+        self.topk_lp = topk_lp
+        self.prefix_len = int(prefix_len)
+        self.chunk_size = int(chunk_size)
+        self.seq_len = self.prefix_len + self.chunk_size
+        self.num_samples = int(tokens.shape[0])
+        self.hidden_size = int(taps.shape[-1])
+        self.top_k = int(topk_idx.shape[-1])
+        self.device = tokens.device
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def close(self) -> None:
+        self.tokens = None  # type: ignore[assignment]
+        self.taps = None  # type: ignore[assignment]
+        self.topk_idx = None  # type: ignore[assignment]
+        self.topk_lp = None  # type: ignore[assignment]
+
+    def __enter__(self) -> "InMemoryDonorCache":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def get_batch(
+        self, indices: Sequence[int] | np.ndarray | torch.Tensor, device: torch.device
+    ) -> Dict[str, torch.Tensor]:
+        if isinstance(indices, torch.Tensor):
+            idx = indices.to(device=self.device, dtype=torch.long)
+        else:
+            idx = torch.as_tensor(indices, device=self.device, dtype=torch.long)
+        toks = self.tokens.index_select(0, idx).to(device=device, dtype=torch.long)
+        taps = self.taps.index_select(0, idx).to(device=device, dtype=torch.float32)
+        tk_idx = self.topk_idx.index_select(0, idx).to(device=device, dtype=torch.long)
+        tk_lp = self.topk_lp.index_select(0, idx).to(device=device, dtype=torch.float32)
+        return {
+            "prefix_ids": toks[:, : self.prefix_len],
+            "target_ids": toks[:, self.prefix_len :],
+            "prefix_unit_taps": taps,
+            "topk_idx": tk_idx,
+            "topk_logprobs": tk_lp,
+        }
+
+    @classmethod
+    @torch.no_grad()
+    def build(
+        cls,
+        donor: FrozenDonorRunner,
+        sequences: torch.Tensor | np.ndarray,
+        *,
+        prefix_len: int,
+        chunk_size: int,
+        top_k: int = 16,
+        batch_size: int = 256,
+    ) -> "InMemoryDonorCache":
+        """Build donor cache directly in GPU VRAM with BF16/FP16 storage (zero disk/CPU I/O)."""
+        if prefix_len < 1 or chunk_size < 1:
+            raise ValueError(f"prefix_len ({prefix_len}) and chunk_size ({chunk_size}) must be >= 1")
+
+        seq_t = (
+            sequences.detach().to(dtype=torch.int32)
+            if isinstance(sequences, torch.Tensor)
+            else torch.from_numpy(np.asarray(sequences, dtype=np.int32))
+        )
+        n_samples, seq_len = int(seq_t.shape[0]), int(seq_t.shape[1])
+        if seq_len != prefix_len + chunk_size:
+            raise ValueError(
+                f"Expected sequences shape [N, {prefix_len + chunk_size}], got {tuple(seq_t.shape)}"
+            )
+
+        vocab_size = donor.cfg.vocab_size
+        eff_topk = min(int(top_k), vocab_size)
+        hidden = donor.cfg.hidden_size
+        device = donor.embed_tokens.weight.device
+        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        store_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+        tokens_gpu = seq_t.to(device=device, non_blocking=True)
+        taps_gpu = torch.empty((n_samples, prefix_len, 3, hidden), device=device, dtype=store_dtype)
+        topk_idx_gpu = torch.empty((n_samples, chunk_size, eff_topk), device=device, dtype=torch.int32)
+        topk_lp_gpu = torch.empty((n_samples, chunk_size, eff_topk), device=device, dtype=store_dtype)
+
+        donor.eval()
+        import contextlib
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if use_bf16
+            else contextlib.nullcontext()
+        )
+        bs = max(1, int(batch_size))
+        for start in range(0, n_samples, bs):
+            end = min(n_samples, start + bs)
+            run_ids = tokens_gpu[start:end, :-1].to(dtype=torch.long)
+            with amp_ctx:
+                res = donor.forward_with_taps(run_ids, use_cache=False)
+
+            taps_gpu[start:end] = res["unit_taps"][:, :prefix_len, :, :].to(dtype=store_dtype)
+
+            tgt_logits = res["logits"][:, prefix_len - 1 : prefix_len - 1 + chunk_size, :].float()
+            lse = torch.logsumexp(tgt_logits, dim=-1, keepdim=True)
+            tk_vals, tk_indices = torch.topk(tgt_logits, k=eff_topk, dim=-1)
+            tk_logprobs = (tk_vals - lse).clamp(min=-65000.0, max=0.0)
+
+            topk_idx_gpu[start:end] = tk_indices.to(dtype=torch.int32)
+            topk_lp_gpu[start:end] = tk_logprobs.to(dtype=store_dtype)
+
+        return cls(
+            tokens_gpu,
+            taps_gpu,
+            topk_idx_gpu,
+            topk_lp_gpu,
+            prefix_len=prefix_len,
+            chunk_size=chunk_size,
+        )

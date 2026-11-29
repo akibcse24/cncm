@@ -34,10 +34,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import math
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +48,7 @@ import torch
 
 from cncm.donor import (
     FrozenDonorRunner,
+    InMemoryDonorCache,
     OfflineDonorCache,
     build_synthetic_donor,
     load_universal_donor,
@@ -149,7 +152,9 @@ def _load_or_build_token_sequences(
     except Exception as exc:
         print(f"      [DATA WARN] smol-smoltalk unavailable ({exc}); filling from cosmopedia-v2", flush=True)
 
-    prose_needed = max(0, needed_tokens - len(collected_chat))
+    n_chat = min(n_seqs, len(collected_chat) // seq_len)
+    n_prose = n_seqs - n_chat
+    prose_needed = n_prose * seq_len
     if prose_needed > 0:
         if "prose_it" not in state:
             state["prose_it"] = iter(load_dataset("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", split="train", streaming=True))
@@ -164,8 +169,6 @@ def _load_or_build_token_sequences(
                 collected_prose.extend(tok.encode(txt).ids)
         print(f"      [DATA R{round_idx}] Streamed {len(collected_prose):,} prose tokens from cosmopedia-v2", flush=True)
 
-    n_chat = min(n_seqs, len(collected_chat) // seq_len)
-    n_prose = n_seqs - n_chat
     seqs_list: List[np.ndarray] = []
     if n_chat > 0:
         seqs_list.append(np.asarray(collected_chat[: n_chat * seq_len], dtype=np.int32).reshape(n_chat, seq_len))
@@ -187,6 +190,9 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
         if args.device
         else ("cuda" if torch.cuda.is_available() else "cpu")
     )
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (out_dir / "donor_cache")
@@ -278,6 +284,28 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
     n_rounds = max(1, int(args.cache_rounds))
     limit_sec = float(args.limit_hours) * 3600.0 if float(args.limit_hours) > 0.0 else float("inf")
     val_cache_dir = cache_dir.parent / (cache_dir.name + "_val")
+    use_gpu_cache = bool(getattr(args, "gpu_cache", False))
+    use_bf16 = bool(getattr(args, "bf16", False)) and device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    def _build_cache(donor_obj: FrozenDonorRunner, seqs_arr: np.ndarray, c_dir: Path) -> Any:
+        if use_gpu_cache:
+            return InMemoryDonorCache.build(
+                donor_obj,
+                seqs_arr,
+                prefix_len=int(args.prefix_len),
+                chunk_size=sc_cfg.chunk_size,
+                top_k=int(args.top_k),
+                batch_size=int(args.cache_batch_size),
+            )
+        return OfflineDonorCache.build(
+            donor_obj,
+            seqs_arr,
+            c_dir,
+            prefix_len=int(args.prefix_len),
+            chunk_size=sc_cfg.chunk_size,
+            top_k=int(args.top_k),
+            batch_size=int(args.cache_batch_size),
+        )
 
     # Reserve locked held-out validation sequences from Round 0
     n_val_seqs = min(max(4, sequences.shape[0] // 20), 512) if sequences.shape[0] >= 16 else 0
@@ -285,24 +313,20 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
     train_seqs_r0 = sequences[:-n_val_seqs] if n_val_seqs > 0 else sequences
 
     print(
-        f"[3/6] Building locked held-out val cache ({val_seqs.shape[0]} seqs) & Round 0 train cache ({train_seqs_r0.shape[0]} seqs)...",
+        f"[3/6] Building locked held-out val cache ({val_seqs.shape[0]} seqs) & Round 0 train cache ({train_seqs_r0.shape[0]} seqs) "
+        f"[gpu_cache={use_gpu_cache}, bf16={use_bf16}]...",
         flush=True,
     )
-    val_cache = OfflineDonorCache.build(
-        donor, val_seqs, val_cache_dir,
-        prefix_len=int(args.prefix_len), chunk_size=sc_cfg.chunk_size,
-        top_k=int(args.top_k), batch_size=int(args.cache_batch_size),
-    )
-    cache = OfflineDonorCache.build(
-        donor, train_seqs_r0, cache_dir,
-        prefix_len=int(args.prefix_len), chunk_size=sc_cfg.chunk_size,
-        top_k=int(args.top_k), batch_size=int(args.cache_batch_size),
-    )
+    t_cb0 = time.time()
+    val_cache = _build_cache(donor, val_seqs, val_cache_dir)
+    cache = _build_cache(donor, train_seqs_r0, cache_dir)
+    cache_build_s = time.time() - t_cb0
+    del train_seqs_r0, sequences
 
     sidecar = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=s1_tok).to(device)
     sidecar.freeze_concept_tokenizer()
     param_counts = sidecar.count_parameters()
-    print(f"[4/6] Initialized 4-Layer CNCM-DeltaNet Sidecar: {param_counts}", flush=True)
+    print(f"[4/6] Initialized 4-Layer CNCM-DeltaNet Sidecar: {param_counts} (R0 cache built in {cache_build_s:.2f}s)", flush=True)
 
     bsz = min(int(args.batch_size), len(cache))
     ridge_stats: Dict[str, float] = {}
@@ -321,14 +345,17 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
     var_p_min = max(4, min(int(args.var_prefix_min), int(args.prefix_len)))
     print(
         f"[5/6] Training Sidecar ({n_rounds} rounds x {args.stage2_steps} steps = {total_planned_steps:,} max steps | "
-        f"limit={args.limit_hours}h | concept_w={args.concept_weight} ar_w={args.ar_draft_weight} ar_steps={args.ar_draft_steps})...",
+        f"limit={args.limit_hours}h | bs={bsz} | bf16={use_bf16} | gpu_cache={use_gpu_cache} | "
+        f"concept_w={args.concept_weight} ar_w={args.ar_draft_weight} ar_steps={args.ar_draft_steps})...",
         flush=True,
     )
-    opt_s2 = torch.optim.AdamW(
-        sidecar.sidecar_trainable_parameters(),
-        lr=float(args.stage2_lr),
-        weight_decay=float(args.weight_decay),
-    )
+    adam_kwargs: Dict[str, Any] = {
+        "lr": float(args.stage2_lr),
+        "weight_decay": float(args.weight_decay),
+    }
+    if device.type == "cuda":
+        adam_kwargs["fused"] = True
+    opt_s2 = torch.optim.AdamW(sidecar.sidecar_trainable_parameters(), **adam_kwargs)
     s2_warmup = max(1, min(500, total_planned_steps // 10))
     rng = np.random.default_rng(int(args.seed) + 99)
     s2_metrics: Dict[str, float] = {}
@@ -342,135 +369,196 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
     rounds_completed = 0
     time_guard_hit = False
 
-    for r_idx in range(n_rounds):
-        if r_idx > 0:
-            if (time.time() - t0) >= limit_sec:
-                time_guard_hit = True
+    prefetch_pool: Optional[ThreadPoolExecutor] = (
+        ThreadPoolExecutor(max_workers=1) if (n_rounds > 1 and not args.smoke) else None
+    )
+    prefetch_fut: Optional[Future[np.ndarray]] = None
+
+    try:
+        for r_idx in range(n_rounds):
+            data_wait_s = 0.0
+            if r_idx > 0:
+                if (time.time() - t0) >= limit_sec:
+                    time_guard_hit = True
+                    break
+                t_wait = time.time()
+                if prefetch_fut is not None:
+                    new_seqs = prefetch_fut.result()
+                    prefetch_fut = None
+                else:
+                    new_seqs = _load_or_build_token_sequences(
+                        args, donor.cfg.vocab_size, seq_len, round_idx=r_idx, stream_iters=stream_state
+                    )
+                data_wait_s = time.time() - t_wait
+                cache.close()
+                del cache
+                if not use_gpu_cache:
+                    donor = donor.to(device).freeze_all()
+                t_cb = time.time()
+                cache = _build_cache(donor, new_seqs, cache_dir)
+                cache_build_s = time.time() - t_cb
+                del new_seqs
+
+            # Overlap CPU HF data streaming for Round `r_idx + 1` while H100 trains Round `r_idx`!
+            if prefetch_pool is not None and (r_idx + 1) < n_rounds:
+                prefetch_fut = prefetch_pool.submit(
+                    _load_or_build_token_sequences,
+                    args,
+                    donor.cfg.vocab_size,
+                    seq_len,
+                    round_idx=r_idx + 1,
+                    stream_iters=stream_state,
+                )
+
+            # Offload donor from GPU during zero-backprop Stage 2 round only on low-VRAM memmap path
+            if not use_gpu_cache:
+                donor = donor.to("cpu")
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+            sidecar.train(True)
+            n_train = len(cache)
+            t_train_start = time.time()
+            steps_this_round = 0
+            for local_step in range(int(args.stage2_steps)):
+                if (time.time() - t0) >= limit_sec:
+                    time_guard_hit = True
+                    break
+
+                lr_now = _cosine_lr(global_step, total_planned_steps, float(args.stage2_lr), s2_warmup)
+                for pg in opt_s2.param_groups:
+                    pg["lr"] = lr_now
+
+                if use_gpu_cache:
+                    b_indices = torch.randint(0, n_train, (min(bsz, n_train),), device=device)
+                else:
+                    b_indices = rng.integers(0, n_train, size=min(bsz, n_train))
+                batch = cache.get_batch(b_indices, device=device)
+
+                if var_p_min < int(args.prefix_len) and float(rng.random()) < 0.5:
+                    k_keep = int(rng.integers(var_p_min, int(args.prefix_len) + 1))
+                    batch = {
+                        "prefix_ids": batch["prefix_ids"][:, -k_keep:],
+                        "target_ids": batch["target_ids"],
+                        "prefix_unit_taps": batch["prefix_unit_taps"][:, -k_keep:],
+                        "topk_idx": batch["topk_idx"],
+                        "topk_logprobs": batch["topk_logprobs"],
+                    }
+
+                opt_s2.zero_grad(set_to_none=True)
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                    if use_bf16
+                    else contextlib.nullcontext()
+                )
+                with amp_ctx:
+                    out_s2 = sidecar.forward_train_from_cache(
+                        batch,
+                        donor_emb_f32,
+                        donor_head_f32,
+                        corrupt_rate=float(args.corrupt_rate),
+                        concept_weight=float(args.concept_weight),
+                        kl_weight=float(args.kl_weight),
+                        router_weight=float(args.router_weight),
+                        ar_draft_weight=float(args.ar_draft_weight),
+                        ar_draft_steps=int(args.ar_draft_steps),
+                    )
+                if not torch.isfinite(out_s2["loss"]):
+                    opt_s2.zero_grad(set_to_none=True)
+                    continue
+                out_s2["loss"].backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(sidecar.sidecar_trainable_parameters(), 1.0)
+                if not torch.isfinite(grad_norm):
+                    opt_s2.zero_grad(set_to_none=True)
+                    continue
+                opt_s2.step()
+                global_step += 1
+                steps_this_round += 1
+
+                is_log = (
+                    global_step == 1
+                    or (local_step + 1) == int(args.stage2_steps)
+                    or global_step % max(1, int(args.log_every)) == 0
+                )
+                if is_log:
+                    s2_metrics = {
+                        "round": r_idx,
+                        "step": global_step,
+                        "loss": round(float(out_s2["loss"].item()), 4),
+                        "concept": round(float(out_s2["concept_loss"].item()), 4),
+                        "ar_kl": round(float(out_s2["ar_kl_loss"].item()), 4),
+                        "ar_acc": round(float(out_s2["ar_top1_acc"].item()), 4),
+                        "router": round(float(out_s2["router_loss"].item()), 4),
+                    }
+                    val_str = ""
+                    if (local_step + 1) == int(args.stage2_steps) or global_step % max(1, int(args.log_every) * 2) == 0:
+                        sidecar.eval()
+                        with torch.no_grad():
+                            v_kls, v_accs, v_con = [], [], []
+                            for vs in range(0, len(val_cache), min(bsz, len(val_cache))):
+                                ve = min(len(val_cache), vs + min(bsz, len(val_cache)))
+                                v_amp = (
+                                    torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                                    if use_bf16
+                                    else contextlib.nullcontext()
+                                )
+                                with v_amp:
+                                    vo = sidecar.forward_train_from_cache(
+                                        val_cache.get_batch(range(vs, ve), device=device),
+                                        donor_emb_f32,
+                                        donor_head_f32,
+                                        corrupt_rate=0.0,
+                                        concept_weight=float(args.concept_weight),
+                                        kl_weight=float(args.kl_weight),
+                                        router_weight=float(args.router_weight),
+                                        ar_draft_weight=float(args.ar_draft_weight),
+                                        ar_draft_steps=int(args.ar_draft_steps),
+                                    )
+                                v_kls.append(float(vo["ar_kl_loss"].item()))
+                                v_accs.append(float(vo["ar_top1_acc"].item()))
+                                v_con.append(float(vo["concept_loss"].item()))
+                            cur_val_acc = sum(v_accs) / max(1, len(v_accs))
+                            val_metrics = {
+                                "val_ar_kl": round(sum(v_kls) / max(1, len(v_kls)), 4),
+                                "val_ar_acc": round(cur_val_acc, 4),
+                                "val_concept": round(sum(v_con) / max(1, len(v_con)), 4),
+                                "elapsed_h": round((time.time() - t0) / 3600.0, 2),
+                            }
+                            if cur_val_acc >= best_val_ar_acc:
+                                best_val_ar_acc = cur_val_acc
+                                best_sd_cpu = {k: v.detach().cpu().clone() for k, v in sidecar.state_dict().items()}
+                            val_str = f" | {val_metrics}"
+                        sidecar.train(True)
+                    print(f"      [Stage 2 R{r_idx}] step {global_step}/{total_planned_steps} | {s2_metrics}{val_str}", flush=True)
+
+            train_s = max(1e-6, time.time() - t_train_start)
+            steps_per_sec = steps_this_round / train_s
+            tok_per_sec = steps_per_sec * bsz * int(args.prefix_len)
+            print(
+                f"      [ROUND R{r_idx} PERF] data_wait={data_wait_s:.2f}s | cache_build={cache_build_s:.2f}s | "
+                f"train={train_s:.2f}s ({steps_per_sec:.1f} steps/s, {tok_per_sec:,.0f} prefix-tok/s)",
+                flush=True,
+            )
+
+            rounds_completed = r_idx + 1
+            # Preemption-proof periodic `.sidecar.gguf` save whenever validation accuracy improves!
+            if best_sd_cpu is not None and best_val_ar_acc > last_exported_val_acc and n_rounds > 1:
+                cur_sd = {k: v.detach().clone() for k, v in sidecar.state_dict().items()}
+                sidecar.load_state_dict(best_sd_cpu, strict=True)
+                tmp_gguf = gguf_path.with_suffix(".gguf.tmp")
+                export_sidecar_gguf(sidecar, tmp_gguf, quant=args.quant)
+                tmp_gguf.replace(gguf_path)
+                sidecar.load_state_dict(cur_sd, strict=True)
+                del cur_sd
+                last_exported_val_acc = best_val_ar_acc
+                print(f"      [CHECKPOINT] Saved best `.sidecar.gguf` (val_ar_acc={best_val_ar_acc:.4f}) -> {gguf_path.name}", flush=True)
+
+            if time_guard_hit:
+                print(f"      [TIME GUARD] Reached {args.limit_hours}h limit cleanly at step {global_step} (round {r_idx}).", flush=True)
                 break
-            cache.close()
-            new_seqs = _load_or_build_token_sequences(
-                args, donor.cfg.vocab_size, seq_len, round_idx=r_idx, stream_iters=stream_state
-            )
-            donor = donor.to(device).freeze_all()
-            cache = OfflineDonorCache.build(
-                donor, new_seqs, cache_dir,
-                prefix_len=int(args.prefix_len), chunk_size=sc_cfg.chunk_size,
-                top_k=int(args.top_k), batch_size=int(args.cache_batch_size),
-            )
-            del new_seqs
-
-        # Offload donor from GPU during zero-backprop Stage 2 round
-        donor = donor.to("cpu")
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-        sidecar.train(True)
-        n_train = len(cache)
-        for local_step in range(int(args.stage2_steps)):
-            if (time.time() - t0) >= limit_sec:
-                time_guard_hit = True
-                break
-
-            lr_now = _cosine_lr(global_step, total_planned_steps, float(args.stage2_lr), s2_warmup)
-            for pg in opt_s2.param_groups:
-                pg["lr"] = lr_now
-
-            b_indices = rng.integers(0, n_train, size=min(bsz, n_train))
-            batch = cache.get_batch(b_indices, device=device)
-
-            if var_p_min < int(args.prefix_len) and float(rng.random()) < 0.5:
-                k_keep = int(rng.integers(var_p_min, int(args.prefix_len) + 1))
-                batch = {
-                    "prefix_ids": batch["prefix_ids"][:, -k_keep:],
-                    "target_ids": batch["target_ids"],
-                    "prefix_unit_taps": batch["prefix_unit_taps"][:, -k_keep:],
-                    "topk_idx": batch["topk_idx"],
-                    "topk_logprobs": batch["topk_logprobs"],
-                }
-
-            opt_s2.zero_grad(set_to_none=True)
-            out_s2 = sidecar.forward_train_from_cache(
-                batch,
-                donor_emb_f32,
-                donor_head_f32,
-                corrupt_rate=float(args.corrupt_rate),
-                concept_weight=float(args.concept_weight),
-                kl_weight=float(args.kl_weight),
-                router_weight=float(args.router_weight),
-                ar_draft_weight=float(args.ar_draft_weight),
-                ar_draft_steps=int(args.ar_draft_steps),
-            )
-            out_s2["loss"].backward()
-            torch.nn.utils.clip_grad_norm_(sidecar.sidecar_trainable_parameters(), 1.0)
-            opt_s2.step()
-            global_step += 1
-
-            is_log = (
-                global_step == 1
-                or (local_step + 1) == int(args.stage2_steps)
-                or global_step % max(1, int(args.log_every)) == 0
-            )
-            if is_log:
-                s2_metrics = {
-                    "round": r_idx,
-                    "step": global_step,
-                    "loss": round(float(out_s2["loss"].item()), 4),
-                    "concept": round(float(out_s2["concept_loss"].item()), 4),
-                    "ar_kl": round(float(out_s2["ar_kl_loss"].item()), 4),
-                    "ar_acc": round(float(out_s2["ar_top1_acc"].item()), 4),
-                    "router": round(float(out_s2["router_loss"].item()), 4),
-                }
-                val_str = ""
-                if (local_step + 1) == int(args.stage2_steps) or global_step % max(1, int(args.log_every) * 2) == 0:
-                    sidecar.eval()
-                    with torch.no_grad():
-                        v_kls, v_accs, v_con = [], [], []
-                        for vs in range(0, len(val_cache), min(bsz, len(val_cache))):
-                            ve = min(len(val_cache), vs + min(bsz, len(val_cache)))
-                            vo = sidecar.forward_train_from_cache(
-                                val_cache.get_batch(range(vs, ve), device=device),
-                                donor_emb_f32,
-                                donor_head_f32,
-                                corrupt_rate=0.0,
-                                concept_weight=float(args.concept_weight),
-                                kl_weight=float(args.kl_weight),
-                                router_weight=float(args.router_weight),
-                                ar_draft_weight=float(args.ar_draft_weight),
-                                ar_draft_steps=int(args.ar_draft_steps),
-                            )
-                            v_kls.append(float(vo["ar_kl_loss"].item()))
-                            v_accs.append(float(vo["ar_top1_acc"].item()))
-                            v_con.append(float(vo["concept_loss"].item()))
-                        cur_val_acc = sum(v_accs) / max(1, len(v_accs))
-                        val_metrics = {
-                            "val_ar_kl": round(sum(v_kls) / max(1, len(v_kls)), 4),
-                            "val_ar_acc": round(cur_val_acc, 4),
-                            "val_concept": round(sum(v_con) / max(1, len(v_con)), 4),
-                            "elapsed_h": round((time.time() - t0) / 3600.0, 2),
-                        }
-                        if cur_val_acc >= best_val_ar_acc:
-                            best_val_ar_acc = cur_val_acc
-                            best_sd_cpu = {k: v.detach().cpu().clone() for k, v in sidecar.state_dict().items()}
-                        val_str = f" | {val_metrics}"
-                    sidecar.train(True)
-                print(f"      [Stage 2 R{r_idx}] step {global_step}/{total_planned_steps} | {s2_metrics}{val_str}", flush=True)
-
-        rounds_completed = r_idx + 1
-        # Preemption-proof periodic `.sidecar.gguf` save whenever validation accuracy improves!
-        if best_sd_cpu is not None and best_val_ar_acc > last_exported_val_acc and n_rounds > 1:
-            cur_sd = {k: v.detach().clone() for k, v in sidecar.state_dict().items()}
-            sidecar.load_state_dict(best_sd_cpu, strict=True)
-            tmp_gguf = gguf_path.with_suffix(".gguf.tmp")
-            export_sidecar_gguf(sidecar, tmp_gguf, quant=args.quant)
-            tmp_gguf.replace(gguf_path)
-            sidecar.load_state_dict(cur_sd, strict=True)
-            del cur_sd
-            last_exported_val_acc = best_val_ar_acc
-            print(f"      [CHECKPOINT] Saved best `.sidecar.gguf` (val_ar_acc={best_val_ar_acc:.4f}) -> {gguf_path.name}", flush=True)
-
-        if time_guard_hit:
-            print(f"      [TIME GUARD] Reached {args.limit_hours}h limit cleanly at step {global_step} (round {r_idx}).", flush=True)
-            break
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=False, cancel_futures=True)
 
     if best_sd_cpu is not None:
         sidecar.load_state_dict(best_sd_cpu, strict=True)
@@ -599,6 +687,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--quant", type=str, default="q8_0", choices=["q4_0", "q8_0", "f16", "f32"], help="GGUF export quantization")
     ap.add_argument("--device", type=str, default="", help="Override device (cpu / cuda)")
     ap.add_argument("--fp32-donor", action="store_true", help="Keep donor in FP32 even on CUDA")
+    ap.add_argument("--gpu-cache", action="store_true", help="Keep donor cache directly in GPU VRAM (zero disk/CPU I/O on >=24GB GPUs)")
+    ap.add_argument("--bf16", action="store_true", help="Enable BF16 autocast in Stage 2 (H100/A100 Tensor Cores)")
     ap.add_argument("--skip-parity", action="store_true", help="Skip startup donor parity check")
     ap.add_argument("--log-every", type=int, default=100, help="Logging interval in steps")
     ap.add_argument("--seed", type=int, default=42)
