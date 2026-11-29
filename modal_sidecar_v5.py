@@ -177,13 +177,28 @@ def main(
     self_feed_prob: float = 0.0,
     cache_rounds: int = 120,
     seed: int = 42,
+    spawn_only: bool = False,
 ) -> None:
     hf_token = _read_local_hf_token()
     print(
         f"[LOCAL] Launching Modal H100 Path A training (limit_hours={limit_hours}, "
-        f"resume={resume_from_vol or 'none'}, out={out_subdir}, lr={stage2_lr}, ss={self_feed_prob})...",
+        f"resume={resume_from_vol or 'none'}, out={out_subdir}, lr={stage2_lr}, ss={self_feed_prob}, spawn={spawn_only})...",
         flush=True,
     )
+    if spawn_only:
+        call = run_sidecar_v5_h100.spawn(
+            hf_token=hf_token,
+            limit_hours=limit_hours,
+            resume_from_vol=resume_from_vol,
+            out_subdir=out_subdir,
+            stage2_lr=stage2_lr,
+            self_feed_prob=self_feed_prob,
+            cache_rounds=cache_rounds,
+            seed=seed,
+        )
+        print(f"[SPAWNED DETACHED] FunctionCall ID: {call.object_id}", flush=True)
+        print(f"[SPAWNED DETACHED] Output volume: /vol/cncm/{out_subdir}/llama_L16.sidecar.gguf", flush=True)
+        return
     payload = run_sidecar_v5_h100.remote(
         hf_token=hf_token,
         limit_hours=limit_hours,
