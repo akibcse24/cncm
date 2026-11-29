@@ -324,6 +324,20 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
     del train_seqs_r0, sequences
 
     sidecar = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=s1_tok).to(device)
+    resume_path_str = str(getattr(args, "resume_sidecar", "") or "").strip()
+    if resume_path_str:
+        resume_p = Path(resume_path_str)
+        if not resume_p.exists():
+            raise FileNotFoundError(f"--resume-sidecar file not found: {resume_p}")
+        if resume_p.suffix.lower() == ".gguf":
+            loaded_sc = load_sidecar_gguf(resume_p, device=device)
+            sidecar.load_state_dict(loaded_sc.state_dict(), strict=True)
+            del loaded_sc
+        else:
+            ckpt = torch.load(resume_p, map_location=device)
+            sd_in = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+            sidecar.load_state_dict(sd_in, strict=True)
+        print(f"      [RESUME] Loaded warm-start sidecar weights from {resume_p}", flush=True)
     sidecar.freeze_concept_tokenizer()
     param_counts = sidecar.count_parameters()
     print(f"[4/6] Initialized 4-Layer CNCM-DeltaNet Sidecar: {param_counts} (R0 cache built in {cache_build_s:.2f}s)", flush=True)
@@ -462,6 +476,7 @@ def run_path_a_surgery(args: argparse.Namespace) -> Dict[str, Any]:
                         router_weight=float(args.router_weight),
                         ar_draft_weight=float(args.ar_draft_weight),
                         ar_draft_steps=int(args.ar_draft_steps),
+                        self_feed_prob=float(getattr(args, "self_feed_prob", 0.0)),
                     )
                 if not torch.isfinite(out_s2["loss"]):
                     opt_s2.zero_grad(set_to_none=True)
@@ -682,6 +697,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kl-weight", type=float, default=1.0, help="Concept finest-level KL weight")
     ap.add_argument("--ar-draft-weight", type=float, default=1.5, help="EAGLE-3 multi-step AR drafter KL weight")
     ap.add_argument("--ar-draft-steps", type=int, default=5, help="EAGLE-3 AR rollout steps during training")
+    ap.add_argument("--self-feed-prob", type=float, default=0.0, help="Scheduled sampling prob for self-fed AR rollout tokens")
+    ap.add_argument("--resume-sidecar", type=str, default="", help="Optional .sidecar.gguf or .sidecar.pt to resume training from")
     ap.add_argument("--router-weight", type=float, default=0.2, help="Learned Dual-Mode Router BCE loss weight")
 
     ap.add_argument("--quant", type=str, default="q8_0", choices=["q4_0", "q8_0", "f16", "f32"], help="GGUF export quantization")

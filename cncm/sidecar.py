@@ -827,25 +827,34 @@ class CNCMDeltaNetSidecar(nn.Module):
         donor_lm_head_weight: torch.Tensor,
         ar_steps: int = 5,
         router_weight: float = 0.0,
+        self_feed_prob: float = 0.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """EAGLE-3 multi-step autoregressive rollout KL on the 4-layer `CNCM-DeltaNet` state (0 donor FLOPs).
 
         Step 0 uses `h_last` directly from Phase A; steps `1..ar_steps-1` roll out on a cloned
-        `584 KB` state feeding `(self_step_proj(h_prev), svd_embed(target_ids[:, m-1]))` so
-        multi-step speculative drafting stays sharp without blurring token order.
+        `584 KB` state feeding `(self_step_proj(h_prev), svd_embed(prev_tok))` where `prev_tok`
+        mixes teacher `target_ids[:, m-1]` with the sidecar's own previous `argmax` prediction
+        at probability `self_feed_prob` (scheduled sampling to eliminate multi-step exposure bias).
         Also optionally trains `router_gate` to predict per-token AR uncertainty (`pred_m != gold_m`).
         """
         n_steps = max(1, min(int(ar_steps), int(target_ids.shape[1])))
         w_dtype = self.self_step_proj.weight.dtype
         roll_state = self.snapshot_state(prefix_state)
         h_cur = h_last  # [B, 1, H_sc]
+        prev_pred: Optional[torch.Tensor] = None
+        use_ss = self.training and float(self_feed_prob) > 0.0
 
         step_kls: List[torch.Tensor] = []
         step_accs: List[torch.Tensor] = []
         router_bces: List[torch.Tensor] = []
         for m in range(n_steps):
             if m > 0:
-                prev_tok = target_ids[:, m - 1 : m]
+                gold_prev = target_ids[:, m - 1 : m]
+                if use_ss and prev_pred is not None:
+                    ss_mask = torch.rand(gold_prev.shape, device=gold_prev.device) < float(self_feed_prob)
+                    prev_tok = torch.where(ss_mask, prev_pred, gold_prev)
+                else:
+                    prev_tok = gold_prev
                 svd_tok = self.concept_tokenizer.project_tokens_svd(prev_tok, donor_embed_weight).to(dtype=w_dtype)
                 x_m = self.fusion_norm(self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok))
                 h_cur, roll_state = self.run_phase_a_prefix(x_m, state=roll_state, return_hidden=True)
@@ -863,6 +872,7 @@ class CNCMDeltaNetSidecar(nn.Module):
             step_kls.append(kl_m)
             with torch.no_grad():
                 pred_m = logits_m.argmax(dim=-1)  # [B, 1]
+                prev_pred = pred_m.detach()
                 gold_m = topk_idx[:, m : m + 1, 0]
                 is_wrong = (pred_m != gold_m).float()
                 step_accs.append(1.0 - is_wrong.mean())
@@ -891,6 +901,7 @@ class CNCMDeltaNetSidecar(nn.Module):
         router_weight: float = 0.2,
         ar_draft_weight: float = 1.5,
         ar_draft_steps: int = 5,
+        self_feed_prob: float = 0.0,
         sensitive_token_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Complete zero-backprop Stage 2 training step from `OfflineDonorCache` tensors.
@@ -922,6 +933,7 @@ class CNCMDeltaNetSidecar(nn.Module):
                 donor_lm_head_weight=donor_lm_head_weight,
                 ar_steps=ar_draft_steps,
                 router_weight=float(router_weight) if not run_concept_branch else 0.0,
+                self_feed_prob=float(self_feed_prob),
             )
         else:
             ar_kl_loss = h_prefix.new_zeros(())

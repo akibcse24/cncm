@@ -59,16 +59,22 @@ app = modal.App(APP_NAME, image=image)
 vol = modal.Volume.from_name("cncm-checkpoints", create_if_missing=True)
 
 
-@app.function(gpu="H100", timeout=75 * 60, cpu=8, memory=32768, volumes={"/vol/cncm": vol})
+@app.function(gpu="H100", timeout=120 * 60, cpu=8, memory=32768, volumes={"/vol/cncm": vol})
 def run_sidecar_v5_h100(
     hf_token: str = "",
     donor: str = "HuggingFaceTB/SmolLM2-360M-Instruct",
     limit_hours: float = 0.88,
+    resume_from_vol: str = "",
+    out_subdir: str = "sidecar_v5_out",
+    stage2_lr: float = 8e-4,
+    self_feed_prob: float = 0.0,
+    cache_rounds: int = 120,
+    seed: int = 42,
 ) -> Dict[str, bytes]:
     import subprocess
     import sys
 
-    out_dir = Path("/vol/cncm/sidecar_v5_out")
+    out_dir = Path("/vol/cncm") / out_subdir
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_cache = Path("/tmp/donor_cache")
 
@@ -88,26 +94,30 @@ def run_sidecar_v5_h100(
         "--prefix-len", "64",
         "--var-prefix-min", "8",
         "--cache-seqs", "24576",
-        "--cache-rounds", "120",
+        "--cache-rounds", str(cache_rounds),
         "--limit-hours", str(limit_hours),
         "--cache-batch-size", "512",
         "--stage1-steps", "0",
         "--stage2-steps", "200",
         "--batch-size", "256",
-        "--stage2-lr", "8e-4",
+        "--stage2-lr", str(stage2_lr),
         "--weight-decay", "0.05",
         "--concept-weight", "0.0",
         "--kl-weight", "0.0",
         "--ar-draft-weight", "1.0",
         "--ar-draft-steps", "6",
+        "--self-feed-prob", str(self_feed_prob),
         "--router-weight", "0.15",
         "--log-every", "100",
+        "--seed", str(seed),
         "--gpu-cache",
         "--bf16",
         "--quant", "q4_0",
         "--cache-dir", str(tmp_cache),
         "--out-dir", str(out_dir),
     ]
+    if resume_from_vol:
+        cmd.extend(["--resume-sidecar", resume_from_vol])
     print("[MODAL H100 V5 LAUNCH]", " ".join(cmd), flush=True)
     try:
         proc = subprocess.Popen(
@@ -122,12 +132,14 @@ def run_sidecar_v5_h100(
         assert proc.stdout is not None
         for line in proc.stdout:
             print(line, end="", flush=True)
+            if "[CHECKPOINT]" in line:
+                vol.commit()
         rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"universal_surgery.py exited with code {rc}")
     finally:
         vol.commit()
-        print("[MODAL VOLUME] Committed /vol/cncm/sidecar_v5_out.", flush=True)
+        print(f"[MODAL VOLUME] Committed {out_dir}.", flush=True)
 
     payload: Dict[str, bytes] = {}
     for fname in ("llama_L16.sidecar.gguf", "sidecar_surgery_report.json"):
@@ -157,11 +169,32 @@ def _read_local_hf_token() -> str:
 
 
 @app.local_entrypoint()
-def main(limit_hours: float = 0.88) -> None:
+def main(
+    limit_hours: float = 0.88,
+    resume_from_vol: str = "",
+    out_subdir: str = "sidecar_v5_out",
+    stage2_lr: float = 8e-4,
+    self_feed_prob: float = 0.0,
+    cache_rounds: int = 120,
+    seed: int = 42,
+) -> None:
     hf_token = _read_local_hf_token()
-    print(f"[LOCAL] Launching 1-hour Modal H100 Path A V5 training (limit_hours={limit_hours})...", flush=True)
-    payload = run_sidecar_v5_h100.remote(hf_token=hf_token, limit_hours=limit_hours)
-    local_out = ROOT_DIR / "sidecar_out_v5"
+    print(
+        f"[LOCAL] Launching Modal H100 Path A training (limit_hours={limit_hours}, "
+        f"resume={resume_from_vol or 'none'}, out={out_subdir}, lr={stage2_lr}, ss={self_feed_prob})...",
+        flush=True,
+    )
+    payload = run_sidecar_v5_h100.remote(
+        hf_token=hf_token,
+        limit_hours=limit_hours,
+        resume_from_vol=resume_from_vol,
+        out_subdir=out_subdir,
+        stage2_lr=stage2_lr,
+        self_feed_prob=self_feed_prob,
+        cache_rounds=cache_rounds,
+        seed=seed,
+    )
+    local_out = ROOT_DIR / out_subdir
     local_out.mkdir(parents=True, exist_ok=True)
     for fname, data in payload.items():
         dst = local_out / fname
