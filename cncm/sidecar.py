@@ -761,9 +761,10 @@ class CNCMDeltaNetSidecar(nn.Module):
         level_lengths = tuple(int(c.shape[1]) for c in target_codes)
 
         eff_corrupt = float(corrupt_rate) if (self.training and corrupt_rate > 0.0) else 0.0
+        tok_dtype = self.concept_tokenizer.dec_out_proj.weight.dtype
         with torch.no_grad():
             cond_list = self.concept_tokenizer.quantizer.build_stage2_conditioning(
-                target_codes, corrupt_rate=eff_corrupt, dtype=w_dtype
+                target_codes, corrupt_rate=eff_corrupt, dtype=tok_dtype
             )
 
         parts: List[torch.Tensor] = []

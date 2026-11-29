@@ -139,6 +139,30 @@ def _cosine_lr(step: int, total_steps: int, peak_lr: float, warmup_steps: int, m
     return peak_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
 
+def _quant_lr(progress: float, peak_lr: float, levels: int = 64, warm_levels: int = 2, min_ratio: float = 0.05) -> float:
+    """Piecewise-constant warmup+cosine LR with only `levels` distinct values.
+
+    torch_xla embeds a Python-float LR in the compiled graph, so a per-step LR would trigger a
+    recompile on every step. Quantizing to `levels` values bounds recompiles to <= `levels` per run.
+    """
+    p = min(1.0, max(0.0, float(progress)))
+    idx = min(levels - 1, int(p * levels))
+    if idx < warm_levels:
+        return peak_lr * float(idx + 1) / float(warm_levels + 1)
+    q = (float(idx - warm_levels) + 0.5) / float(max(1, levels - warm_levels))
+    return peak_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, q))))
+
+
+def _xla_max_scalar(value: float, device: torch.device, use_xla: bool, world_size: int) -> float:
+    """All-reduce MAX of a scalar so every chip derives the identical LR level (prevents param divergence)."""
+    if not use_xla or world_size <= 1:
+        return float(value)
+    t = torch.tensor([float(value)], dtype=torch.float32, device=device)
+    xm.all_reduce(xm.REDUCE_MAX, [t])
+    _xla_sync()
+    return float(t.cpu().item())
+
+
 class StaticSeqMemmapDataset(Dataset):
     """Zero-copy fixed-shape `[N, seq_len]` token sequence dataset for static XLA compilation."""
 
@@ -345,15 +369,15 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
         if is_master:
             print(f"[SIDECAR-TPU] Resumed warm-start weights from {resume_path_str}", flush=True)
 
-    sidecar.freeze_concept_tokenizer()
-    if use_xla:
-        sidecar = sidecar.to(dtype=torch.bfloat16)
-    sidecar = sidecar.to(device)
-
-    trainable = sidecar.sidecar_trainable_parameters()
-    opt = torch.optim.AdamW(trainable, lr=float(args.lr), weight_decay=float(args.weight_decay), betas=(0.9, 0.95))
+    use_bf16 = use_xla or bool(args.cpu_bf16)
+    concept_w = float(args.concept_weight)
+    kl_w = float(args.kl_weight)
+    ar_w = float(args.ar_draft_weight)
+    concept_mode = (concept_w > 0.0) or (kl_w > 0.0)
 
     seq_len = int(args.prefix_len) + int(args.chunk_size)
+    prefix_len = int(args.prefix_len)
+    chunk_size = int(args.chunk_size)
     train_ds = StaticSeqMemmapDataset(data_dir / "train.bin", seq_len=seq_len, vocab_size=donor.cfg.vocab_size)
     val_ds = StaticSeqMemmapDataset(data_dir / "val.bin", seq_len=seq_len, vocab_size=donor.cfg.vocab_size)
 
@@ -377,6 +401,91 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
         drop_last=True,
         num_workers=0,
     )
+
+    # ------------------------------------------------------------------
+    # Stage 1 (FP32, all chips): train the SVD-FSQ concept tokenizer so concept codes are meaningful.
+    # ------------------------------------------------------------------
+    s1_steps = int(args.stage1_steps)
+    if concept_mode and s1_steps <= 0 and is_master:
+        print("[SIDECAR-TPU WARN] concept training requested with --stage1-steps 0: tokenizer codes will be untrained!", flush=True)
+    if s1_steps > 0:
+        s1_tok = s1_tok.to(device)
+        for p in s1_tok.parameters():
+            p.requires_grad_(True)
+        s1_tok.train(True)
+        s1_opt = torch.optim.AdamW(s1_tok.parameters(), lr=float(args.stage1_lr), weight_decay=0.01)
+        emb32 = donor_emb_w.float()
+        head32 = donor_head_w.float()
+        s1_warm = max(1, s1_steps // 10)
+        s1_step = 0
+        s1_epoch = 0
+        s1_t0 = time.time()
+        s1_bs = int(args.stage1_batch_size)
+        s1_loader = DataLoader(
+            train_ds,
+            batch_size=s1_bs,
+            sampler=sampler,
+            shuffle=(sampler is None),
+            drop_last=True,
+            num_workers=0,
+        )
+        if is_master:
+            print(f"[SIDECAR-TPU STAGE1] FP32 tokenizer training: {s1_steps:,} steps | bs/chip={s1_bs} | lr={args.stage1_lr}", flush=True)
+        while s1_step < s1_steps:
+            if sampler is not None:
+                sampler.set_epoch(10_000 + s1_epoch)
+            s1_epoch += 1
+            s1_iter = pl.MpDeviceLoader(s1_loader, device) if use_xla else s1_loader
+            for s_ids in s1_iter:
+                if s1_step >= s1_steps:
+                    break
+                if not use_xla:
+                    s_ids = s_ids.to(device)
+                n_ch = s_ids.shape[1] // chunk_size
+                chunks = s_ids[:, : n_ch * chunk_size].reshape(-1, chunk_size)
+                lr1 = _quant_lr(float(s1_step) / float(max(1, s1_steps)), float(args.stage1_lr), min_ratio=0.1)
+                for pg in s1_opt.param_groups:
+                    pg["lr"] = lr1
+                s1_opt.zero_grad(set_to_none=True)
+                out1 = s1_tok.forward_stage1(chunks, emb32, head32, apply_fine_drop=False)
+                out1["loss"].backward()
+                if use_xla:
+                    xm.reduce_gradients(s1_opt)
+                    torch.nn.utils.clip_grad_norm_(s1_tok.parameters(), 1.0)
+                    s1_opt.step()
+                    _xla_sync()
+                else:
+                    torch.nn.utils.clip_grad_norm_(s1_tok.parameters(), 1.0)
+                    s1_opt.step()
+                s1_step += 1
+                if s1_step == 1 or s1_step % max(1, int(args.log_every)) == 0 or s1_step == s1_steps:
+                    if use_xla:
+                        _xla_sync()
+                    if is_master:
+                        print(
+                            f"  [STAGE1] step {s1_step}/{s1_steps} | loss={out1['loss'].detach().cpu().item():.4f} | "
+                            f"recon_acc={out1['recon_acc'].detach().cpu().item():.4f} | "
+                            f"elapsed={(time.time() - s1_t0)/60:.1f}m",
+                            flush=True,
+                        )
+        del s1_opt, s1_loader
+        gc.collect()
+        if use_xla:
+            xm.rendezvous("stage1_done")
+
+    s1_tok.eval()
+    sidecar.freeze_concept_tokenizer()
+    if use_bf16:
+        # Keep the FSQ tokenizer in FP32 (exact codes); run the sidecar generator in native BF16.
+        for child_name, child in sidecar.named_children():
+            if child_name != "concept_tokenizer":
+                child.to(dtype=torch.bfloat16)
+        sidecar.l0_queries.data = sidecar.l0_queries.data.to(dtype=torch.bfloat16)
+        sidecar.concept_tokenizer.to(dtype=torch.float32)
+    sidecar = sidecar.to(device)
+
+    trainable = sidecar.sidecar_trainable_parameters()
+    opt = torch.optim.AdamW(trainable, lr=float(args.lr), weight_decay=float(args.weight_decay), betas=(0.9, 0.95))
 
     total_steps = int(args.steps)
     warmup_steps = max(1, min(1000, total_steps // 20))
@@ -418,10 +527,11 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
             "topk_logprobs": tk_logprobs,
         }
 
-    def _eval_val() -> Tuple[float, float]:
+    def _eval_val() -> Tuple[float, float, float]:
         sidecar.eval()
         v_kls: List[float] = []
         v_accs: List[float] = []
+        v_cons: List[float] = []
         with torch.no_grad():
             for v_seq in val_loader:
                 v_seq = v_seq.to(device)
@@ -431,10 +541,10 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                     donor_emb_w,
                     donor_head_w,
                     corrupt_rate=0.0,
-                    concept_weight=0.0,
-                    kl_weight=0.0,
+                    concept_weight=concept_w,
+                    kl_weight=kl_w,
                     router_weight=float(args.router_weight),
-                    ar_draft_weight=1.0,
+                    ar_draft_weight=max(ar_w, 1e-6),
                     ar_draft_steps=int(args.ar_draft_steps),
                     self_feed_prob=0.0,
                 )
@@ -442,21 +552,25 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                     _xla_sync()
                 v_kls.append(float(vo["ar_kl_loss"].detach().cpu().item()))
                 v_accs.append(float(vo["ar_top1_acc"].detach().cpu().item()))
+                v_cons.append(float(vo["concept_loss"].detach().cpu().item()))
                 if len(v_kls) >= 8:
                     break
         sidecar.train(True)
         return (
             sum(v_kls) / max(1, len(v_kls)),
             sum(v_accs) / max(1, len(v_accs)),
+            sum(v_cons) / max(1, len(v_cons)),
         )
 
     best_val_acc = -1.0
+    best_score = -1e9
     last_val_kl = 0.0
     last_save = time.time()
     t_loop = time.time()
     step = 0
     epoch = 0
     time_up = False
+    cur_lr = _quant_lr(0.0, float(args.lr))
     sidecar.train(True)
 
     while step < total_steps and not time_up:
@@ -468,7 +582,7 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
         for seq_ids in loader_iter:
             if step >= total_steps:
                 break
-            lr_now = _cosine_lr(step, total_steps, float(args.lr), warmup_steps)
+            lr_now = cur_lr
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
 
@@ -481,11 +595,11 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                 batch,
                 donor_emb_w,
                 donor_head_w,
-                corrupt_rate=0.0,
-                concept_weight=0.0,
-                kl_weight=0.0,
+                corrupt_rate=float(args.corrupt_rate) if concept_mode else 0.0,
+                concept_weight=concept_w,
+                kl_weight=kl_w,
                 router_weight=float(args.router_weight),
-                ar_draft_weight=1.0,
+                ar_draft_weight=ar_w,
                 ar_draft_steps=int(args.ar_draft_steps),
                 self_feed_prob=float(args.self_feed_prob),
             )
@@ -514,6 +628,7 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                         f"loss={out_s2['loss'].detach().cpu().item():.4f} | "
                         f"ar_kl={out_s2['ar_kl_loss'].detach().cpu().item():.4f} | "
                         f"ar_acc={out_s2['ar_top1_acc'].detach().cpu().item():.4f} | "
+                        f"concept={out_s2['concept_loss'].detach().cpu().item():.4f} | "
                         f"speed={tps:,.0f} tok/s | elapsed_h={(time.time() - t0)/3600:.2f}",
                         flush=True,
                     )
@@ -535,6 +650,10 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                 need_save, time_up = _xla_sync_flags(
                     [local_need_save, local_time_up], device, use_xla, world_size
                 )
+                # Time-aware, chip-synchronized LR level: cosine cooldown completes exactly by the time guard.
+                elapsed_sync = _xla_max_scalar(now - t0, device, use_xla, world_size)
+                time_prog = (elapsed_sync / limit_sec) if math.isfinite(limit_sec) and limit_sec > 0 else 0.0
+                cur_lr = _quant_lr(max(float(step) / float(max(1, total_steps)), time_prog), float(args.lr))
             else:
                 need_save = False
 
@@ -545,14 +664,16 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                         xm.wait_device_ops()
                     xm.rendezvous("before_save")
                 if is_master:
-                    v_kl, v_acc = _eval_val()
+                    v_kl, v_acc, v_con = _eval_val()
                     last_val_kl = v_kl
+                    score = -(v_con + v_kl) if concept_mode else v_acc
                     print(
-                        f"  [VAL step {step}] val_ar_kl={v_kl:.4f} | val_ar_acc={v_acc:.4f} "
-                        f"(best={max(best_val_acc, v_acc):.4f}) | elapsed_h={(time.time()-t0)/3600:.2f}",
+                        f"  [VAL step {step}] val_ar_kl={v_kl:.4f} | val_ar_acc={v_acc:.4f} | val_concept={v_con:.4f} "
+                        f"(best_acc={max(best_val_acc, v_acc):.4f}) | elapsed_h={(time.time()-t0)/3600:.2f}",
                         flush=True,
                     )
-                    if v_acc >= best_val_acc or not gguf_path.exists():
+                    if score >= best_score or not gguf_path.exists():
+                        best_score = max(best_score, score)
                         best_val_acc = max(best_val_acc, v_acc)
                         cpu_sd = {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in sidecar.state_dict().items()}
                         export_sc = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=SVDConceptTokenizer(sc_cfg, svd_proj=svd_proj))
@@ -568,6 +689,7 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                             "world_size": world_size,
                             "val_ar_kl": round(v_kl, 4),
                             "val_ar_acc": round(v_acc, 4),
+                            "val_concept": round(v_con, 4),
                             "best_val_ar_acc": round(best_val_acc, 4),
                             "elapsed_h": round((time.time() - t0) / 3600.0, 3),
                             "gguf_export": info,
@@ -602,6 +724,14 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--ar-draft-steps", type=int, default=6)
     ap.add_argument("--self-feed-prob", type=float, default=0.15)
     ap.add_argument("--router-weight", type=float, default=0.15)
+    ap.add_argument("--concept-weight", type=float, default=0.0, help="Concept (M-RFSQ code) loss weight; >0 trains the concept head")
+    ap.add_argument("--kl-weight", type=float, default=0.0, help="Finest-level concept KL weight")
+    ap.add_argument("--ar-draft-weight", type=float, default=1.0, help="EAGLE-3 AR drafter KL weight")
+    ap.add_argument("--corrupt-rate", type=float, default=0.30, help="Concept conditioning corruption rate (concept mode)")
+    ap.add_argument("--stage1-steps", type=int, default=0, help="FP32 SVD-FSQ tokenizer pre-training steps (needed for concept mode)")
+    ap.add_argument("--stage1-batch-size", type=int, default=32, help="Stage 1 per-chip batch size (each sequence yields several chunks)")
+    ap.add_argument("--stage1-lr", type=float, default=2.0e-3)
+    ap.add_argument("--cpu-bf16", action="store_true", help="Emulate the TPU BF16 dtype layout on CPU (testing only)")
     ap.add_argument("--batch-size", type=int, default=32, help="Per-chip batch size (32 x 8 chips = 256 global)")
     ap.add_argument("--steps", type=int, default=120000)
     ap.add_argument("--lr", type=float, default=1.2e-4)
