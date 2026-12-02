@@ -199,6 +199,10 @@ def export_sidecar_gguf(
         ("cncm.sidecar.pad_token_id", GGUF_VAL_UINT32, max(0, cfg.pad_token_id)),
         ("cncm.sidecar.bos_token_id", GGUF_VAL_UINT32, max(0, cfg.bos_token_id)),
         ("cncm.sidecar.eos_token_id", GGUF_VAL_UINT32, max(0, cfg.eos_token_id)),
+        ("cncm.sidecar.swa_layers", GGUF_VAL_ARRAY, (GGUF_VAL_UINT32, list(cfg.swa_layers))),
+        ("cncm.sidecar.swa_window", GGUF_VAL_UINT32, cfg.swa_window),
+        ("cncm.sidecar.swa_kv_heads", GGUF_VAL_UINT32, cfg.swa_kv_heads),
+        ("cncm.sidecar.use_gated_align", GGUF_VAL_UINT32, 1 if cfg.use_gated_align else 0),
     ]
 
     sd = sidecar.state_dict()
@@ -344,6 +348,10 @@ def load_sidecar_gguf(
             pad_token_id=int(meta["cncm.sidecar.pad_token_id"]),
             bos_token_id=int(meta["cncm.sidecar.bos_token_id"]),
             eos_token_id=int(meta["cncm.sidecar.eos_token_id"]),
+            swa_layers=tuple(int(x) for x in meta.get("cncm.sidecar.swa_layers", [])),
+            swa_window=int(meta.get("cncm.sidecar.swa_window", 64)),
+            swa_kv_heads=int(meta.get("cncm.sidecar.swa_kv_heads", 0)),
+            use_gated_align=bool(int(meta.get("cncm.sidecar.use_gated_align", 0))),
         )
         sidecar = CNCMDeltaNetSidecar(cfg)
         sd_ref = sidecar.state_dict()

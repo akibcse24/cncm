@@ -28,13 +28,21 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cncm.config import CNCMConfig
-from cncm.deltanet import CNCMDeltaNetBlock, DeltaNetLayerState
+from cncm.deltanet import (
+    CNCMDeltaNetBlock,
+    DeltaNetLayerState,
+    SidecarSlidingWindowBlock,
+)
 from cncm.donor import DonorConfig, FrozenDonorRunner
 from cncm.layers import (
     CNCMDecoderBlock,
     FactorizedConceptHead,
+    LayerKV,
+    QuantizedKV,
     RMSNorm,
     RotaryEmbedding,
+    SwiGLU,
+    _bool_to_additive_mask,
     build_bidirectional_mask,
     get_kv_seq_len,
     truncate_kv_cache,
@@ -86,6 +94,10 @@ class SidecarConfig:
     sidecar_heads: int = 8
     sidecar_intermediate_size: int = 1408
     deltanet_chunk_size: int = 64
+    swa_layers: Tuple[int, ...] = ()
+    swa_window: int = 64
+    swa_kv_heads: int = 0
+    use_gated_align: bool = False
 
     chunk_size: int = 32
     levels: Tuple[int, ...] = ()
@@ -117,6 +129,12 @@ class SidecarConfig:
             self.levels = tuple(int(x) for x in self.levels)
         self.fsq_levels = tuple(int(x) for x in self.fsq_levels)
         self.tap_layers = tuple(int(x) for x in self.tap_layers)  # type: ignore[assignment]
+        self.swa_layers = tuple(
+            sorted({int(x) for x in self.swa_layers if 0 <= int(x) < int(self.sidecar_layers)})
+        )
+        self.swa_window = max(4, int(self.swa_window))
+        self.swa_kv_heads = max(0, int(self.swa_kv_heads))
+        self.use_gated_align = bool(self.use_gated_align)
 
         # Ensure d_vq satisfies divisibility for GroupNorm and decoder RoPE even on tiny test configs
         unit = math.lcm(int(self.pre_quant_norm_groups), int(self.dec_num_heads) * 2)
@@ -182,11 +200,54 @@ class SidecarConfig:
         sidecar_layers: int = 4,
         sidecar_hidden_size: Optional[int] = None,
         d_vq: Optional[int] = None,
+        super_arch: bool = False,
+        swa_layers: Optional[Sequence[int]] = None,
+        swa_window: int = 64,
+        swa_kv_heads: Optional[int] = None,
+        use_gated_align: Optional[bool] = None,
     ) -> "SidecarConfig":
-        h_sc = int(sidecar_hidden_size) if sidecar_hidden_size is not None else min(512, max(128, donor_cfg.hidden_size))
-        n_heads = 8 if h_sc >= 256 else 4
-        h_sc = ((h_sc + n_heads * 2 - 1) // (n_heads * 2)) * (n_heads * 2)
-        dvq = int(d_vq) if d_vq is not None else min(256, max(64, donor_cfg.hidden_size // 2))
+        if super_arch:
+            if sidecar_hidden_size is not None:
+                h_sc = int(sidecar_hidden_size)
+            elif donor_cfg.hidden_size <= 256:
+                h_sc = max(128, donor_cfg.hidden_size)
+            elif donor_cfg.hidden_size <= 1024:
+                h_sc = 768
+            else:
+                h_sc = 1024
+            if h_sc >= 1024:
+                n_heads = 16
+            elif h_sc >= 768:
+                n_heads = 12
+            elif h_sc >= 256:
+                n_heads = 8
+            else:
+                n_heads = 4
+            h_sc = ((h_sc + n_heads * 2 - 1) // (n_heads * 2)) * (n_heads * 2)
+            if d_vq is not None:
+                dvq = int(d_vq)
+            elif donor_cfg.hidden_size > 2048:
+                dvq = 512
+            elif donor_cfg.hidden_size > 512:
+                dvq = 384
+            else:
+                dvq = min(256, max(64, donor_cfg.hidden_size // 2))
+            eff_swa = (
+                tuple(int(x) for x in swa_layers)
+                if swa_layers is not None
+                else ((max(0, int(sidecar_layers) - 1),) if int(sidecar_layers) >= 2 else ())
+            )
+            eff_kv = int(swa_kv_heads) if swa_kv_heads is not None else min(4, n_heads)
+            eff_gated = True if use_gated_align is None else bool(use_gated_align)
+        else:
+            h_sc = int(sidecar_hidden_size) if sidecar_hidden_size is not None else min(512, max(128, donor_cfg.hidden_size))
+            n_heads = 8 if h_sc >= 256 else 4
+            h_sc = ((h_sc + n_heads * 2 - 1) // (n_heads * 2)) * (n_heads * 2)
+            dvq = int(d_vq) if d_vq is not None else min(256, max(64, donor_cfg.hidden_size // 2))
+            eff_swa = tuple(int(x) for x in swa_layers) if swa_layers is not None else ()
+            eff_kv = int(swa_kv_heads) if swa_kv_heads is not None else 0
+            eff_gated = bool(use_gated_align) if use_gated_align is not None else False
+
         return cls(
             donor_arch=donor_cfg.arch,
             donor_id=donor_cfg.donor_id,
@@ -198,11 +259,15 @@ class SidecarConfig:
             sidecar_layers=int(sidecar_layers),
             sidecar_heads=n_heads,
             sidecar_intermediate_size=int(round(h_sc * 2.75 / 64.0)) * 64 or (h_sc * 2),
+            swa_layers=eff_swa,
+            swa_window=int(swa_window),
+            swa_kv_heads=eff_kv,
+            use_gated_align=eff_gated,
             chunk_size=int(chunk_size),
             d_vq=dvq,
             dec_intermediate_size=dvq * 2,
-            concept_head_hidden=min(256, max(64, h_sc // 2)),
-            router_hidden_size=min(128, max(32, h_sc // 4)),
+            concept_head_hidden=min(384 if super_arch else 256, max(64, h_sc // 2)),
+            router_hidden_size=min(256 if super_arch else 128, max(32, h_sc // 4)),
             rms_norm_eps=donor_cfg.rms_norm_eps,
             rope_theta=donor_cfg.rope_theta,
             max_position_embeddings=donor_cfg.max_position_embeddings,
@@ -217,6 +282,7 @@ class SidecarConfig:
         d["levels"] = list(self.levels)
         d["fsq_levels"] = list(self.fsq_levels)
         d["matryoshka_cutoffs"] = list(self.matryoshka_cutoffs)
+        d["swa_layers"] = list(self.swa_layers)
         return d
 
     @classmethod
@@ -343,7 +409,17 @@ class SVDConceptTokenizer(nn.Module):
 
     def encode_z(self, input_ids: torch.Tensor, donor_embed_weight: torch.Tensor) -> torch.Tensor:
         u = self.enc_adapter(self.project_tokens_svd(input_ids, donor_embed_weight))
-        return self.pre_quant_norm(u.transpose(1, 2).contiguous()).transpose(1, 2).contiguous()
+        # Explicit two-pass FP32 centered group variance prevents XLA/TPU `E[X^2] - E[X]^2 < 0`
+        # catastrophic cancellation (`rsqrt(neg) = NaN`) on constant/repeated 16-token spans!
+        u_f = u.float()
+        bsz, seq_len, ch = u_f.shape
+        g = self.cfg.pre_quant_norm_groups
+        u_g = u_f.transpose(1, 2).contiguous().view(bsz, g, ch // g, seq_len)
+        mean = u_g.mean(dim=(2, 3), keepdim=True)
+        diff = u_g - mean
+        var = diff.pow(2).mean(dim=(2, 3), keepdim=True)
+        normed = (diff * torch.rsqrt(var + float(self.pre_quant_norm.eps))).view(bsz, ch, seq_len)
+        return normed.transpose(1, 2).contiguous().to(dtype=u.dtype)
 
     def encode_codes(
         self, input_ids: torch.Tensor, donor_embed_weight: torch.Tensor
@@ -535,9 +611,20 @@ class CNCMDeltaNetSidecar(nn.Module):
             max_position_embeddings=cfg.max_position_embeddings,
             theta=cfg.rope_theta,
         )
+        swa_set = set(cfg.swa_layers)
         self.layers = nn.ModuleList(
             [
-                CNCMDeltaNetBlock(
+                SidecarSlidingWindowBlock(
+                    hidden_size=cfg.sidecar_hidden_size,
+                    num_heads=cfg.sidecar_heads,
+                    intermediate_size=cfg.sidecar_intermediate_size,
+                    num_kv_heads=cfg.swa_kv_heads if cfg.swa_kv_heads > 0 else None,
+                    window_size=cfg.swa_window,
+                    head_dim=head_dim,
+                    rms_norm_eps=cfg.rms_norm_eps,
+                )
+                if layer_idx in swa_set
+                else CNCMDeltaNetBlock(
                     hidden_size=cfg.sidecar_hidden_size,
                     num_heads=cfg.sidecar_heads,
                     intermediate_size=cfg.sidecar_intermediate_size,
@@ -545,10 +632,26 @@ class CNCMDeltaNetSidecar(nn.Module):
                     rms_norm_eps=cfg.rms_norm_eps,
                     chunk_size=cfg.deltanet_chunk_size,
                 )
-                for _ in range(cfg.sidecar_layers)
+                for layer_idx in range(cfg.sidecar_layers)
             ]
         )
         self.final_norm = RMSNorm(cfg.sidecar_hidden_size, eps=cfg.rms_norm_eps)
+
+        self.anchor_proj: Optional[nn.Linear] = (
+            nn.Linear(cfg.sidecar_hidden_size, cfg.sidecar_hidden_size, bias=False)
+            if cfg.use_gated_align
+            else None
+        )
+        self.align_norm: Optional[RMSNorm] = (
+            RMSNorm(cfg.sidecar_hidden_size, eps=cfg.rms_norm_eps)
+            if cfg.use_gated_align
+            else None
+        )
+        self.align_mlp: Optional[SwiGLU] = (
+            SwiGLU(cfg.sidecar_hidden_size, cfg.sidecar_hidden_size * 2)
+            if cfg.use_gated_align
+            else None
+        )
 
         self.concept_head = FactorizedConceptHead(
             hidden_size=cfg.sidecar_hidden_size,
@@ -578,6 +681,28 @@ class CNCMDeltaNetSidecar(nn.Module):
             if mod.bias is not None:
                 nn.init.zeros_(mod.bias)
         nn.init.normal_(self.level_embed.weight, mean=0.0, std=0.02)
+        if self.anchor_proj is not None:
+            nn.init.zeros_(self.anchor_proj.weight)
+        if self.align_mlp is not None:
+            nn.init.normal_(self.align_mlp.gate_proj.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.align_mlp.up_proj.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.align_mlp.down_proj.weight)
+
+    def _project_to_donor_hidden(self, h_norm: torch.Tensor) -> torch.Tensor:
+        if self.align_norm is not None and self.align_mlp is not None:
+            h_norm = h_norm + self.align_mlp(self.align_norm(h_norm))
+        return self.align_proj(h_norm)
+
+    def _build_rollout_step_input(
+        self,
+        h_cur: torch.Tensor,
+        svd_tok: torch.Tensor,
+        h_anchor: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        step_sum = self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok)
+        if self.anchor_proj is not None and h_anchor is not None:
+            step_sum = step_sum + self.anchor_proj(h_anchor)
+        return self.fusion_norm(step_sum)
 
     def freeze_concept_tokenizer(self) -> None:
         self._tokenizer_frozen = True
@@ -828,41 +953,73 @@ class CNCMDeltaNetSidecar(nn.Module):
         donor_lm_head_weight: torch.Tensor,
         ar_steps: int = 5,
         router_weight: float = 0.0,
-        self_feed_prob: float = 0.0,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """EAGLE-3 multi-step autoregressive rollout KL on the 4-layer `CNCM-DeltaNet` state (0 donor FLOPs).
+        self_feed_prob: float | torch.Tensor = 0.0,
+        target_unit_taps: Optional[torch.Tensor] = None,
+        feat_loss_weight: float = 0.0,
+    ) -> Dict[str, torch.Tensor]:
+        """EAGLE-3 / HASS multi-step AR rollout KL + tap feature regression on 4L sidecar state (0 donor FLOPs).
 
         Step 0 uses `h_last` directly from Phase A; steps `1..ar_steps-1` roll out on a cloned
-        `584 KB` state feeding `(self_step_proj(h_prev), svd_embed(prev_tok))` where `prev_tok`
-        mixes teacher `target_ids[:, m-1]` with the sidecar's own previous `argmax` prediction
-        at probability `self_feed_prob` (scheduled sampling to eliminate multi-step exposure bias).
-        Also optionally trains `router_gate` to predict per-token AR uncertainty (`pred_m != gold_m`).
+        state feeding `_build_rollout_step_input(h_prev, svd_embed(prev_tok), h_anchor=h_last)` where
+        `prev_tok` mixes teacher `target_ids[:, m-1]` with the sidecar's own previous `argmax` prediction
+        at probability `self_feed_prob` (supports 0-D device tensor for zero-recompile XLA curricula!).
+        When `target_unit_taps` and `feat_loss_weight > 0` are provided, directly supervises
+        `self_step_proj(h_m)` against `sg(fusion_proj(target_unit_taps[:, m]))` (EAGLE-3 feature loss).
         """
         n_steps = max(1, min(int(ar_steps), int(target_ids.shape[1])))
+        bsz = int(h_last.shape[0])
         w_dtype = self.self_step_proj.weight.dtype
         roll_state = self.snapshot_state(prefix_state)
         h_cur = h_last  # [B, 1, H_sc]
+        h_anchor = h_last
         prev_pred: Optional[torch.Tensor] = None
-        use_ss = self.training and float(self_feed_prob) > 0.0
+        if torch.is_tensor(self_feed_prob):
+            ss_prob_t: Optional[torch.Tensor] = self_feed_prob.to(device=h_last.device, dtype=torch.float32)
+            use_ss = self.training
+        else:
+            ss_val = float(self_feed_prob)
+            use_ss = self.training and ss_val > 0.0
+            ss_prob_t = (
+                torch.tensor(ss_val, device=h_last.device, dtype=torch.float32) if use_ss else None
+            )
+
+        use_feat = (
+            float(feat_loss_weight) > 0.0
+            and target_unit_taps is not None
+            and int(target_unit_taps.shape[1]) > 0
+        )
 
         step_kls: List[torch.Tensor] = []
         step_accs: List[torch.Tensor] = []
+        step_top3_accs: List[torch.Tensor] = []
         router_bces: List[torch.Tensor] = []
+        feat_losses: List[torch.Tensor] = []
         for m in range(n_steps):
             if m > 0:
                 gold_prev = target_ids[:, m - 1 : m]
-                if use_ss and prev_pred is not None:
-                    ss_mask = torch.rand(gold_prev.shape, device=gold_prev.device) < float(self_feed_prob)
+                if use_ss and prev_pred is not None and ss_prob_t is not None:
+                    ss_mask = torch.rand(gold_prev.shape, device=gold_prev.device) < ss_prob_t
                     prev_tok = torch.where(ss_mask, prev_pred, gold_prev)
                 else:
                     prev_tok = gold_prev
                 svd_tok = self.concept_tokenizer.project_tokens_svd(prev_tok, donor_embed_weight).to(dtype=w_dtype)
-                x_m = self.fusion_norm(self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok))
+                x_m = self._build_rollout_step_input(h_cur, svd_tok, h_anchor=h_anchor)
                 h_cur, roll_state = self.run_phase_a_prefix(x_m, state=roll_state, return_hidden=True)
+
+            if use_feat and target_unit_taps is not None and m < int(target_unit_taps.shape[1]):
+                pred_feat = self.self_step_proj(h_cur).float()
+                with torch.no_grad():
+                    tap_m = target_unit_taps[:, m : m + 1, :, :].reshape(
+                        bsz, 1, 3 * self.cfg.donor_hidden_size
+                    ).to(dtype=w_dtype)
+                    tgt_feat = self.fusion_proj(tap_m).float()
+                cos_err = 1.0 - F.cosine_similarity(pred_feat, tgt_feat, dim=-1, eps=1e-6).mean()
+                l1_err = F.smooth_l1_loss(pred_feat, tgt_feat)
+                feat_losses.append(cos_err + 0.1 * l1_err)
 
             h_norm = self.final_norm(h_cur)
             logits_m = F.linear(
-                self.align_proj(h_norm).to(dtype=donor_lm_head_weight.dtype),
+                self._project_to_donor_hidden(h_norm).to(dtype=donor_lm_head_weight.dtype),
                 donor_lm_head_weight,
             )  # [B, 1, V]
             kl_m = sparse_topk_tail_kl_loss(
@@ -872,11 +1029,15 @@ class CNCMDeltaNetSidecar(nn.Module):
             )
             step_kls.append(kl_m)
             with torch.no_grad():
-                pred_m = logits_m.argmax(dim=-1)  # [B, 1]
+                k_eval = min(3, int(logits_m.shape[-1]))
+                top_preds = logits_m.topk(k=k_eval, dim=-1).indices  # [B, 1, k_eval]
+                pred_m = top_preds[:, :, 0]  # [B, 1]
                 prev_pred = pred_m.detach()
                 gold_m = topk_idx[:, m : m + 1, 0]
                 is_wrong = (pred_m != gold_m).float()
                 step_accs.append(1.0 - is_wrong.mean())
+                in_top3 = (top_preds == gold_m.unsqueeze(-1)).any(dim=-1).float().mean()
+                step_top3_accs.append(in_top3)
             if router_weight > 0.0:
                 ex_lg = self.router_gate.predict_exact_mode_logits(h_norm)  # [B, 1]
                 router_bces.append(F.binary_cross_entropy_with_logits(ex_lg.float(), is_wrong))
@@ -886,8 +1047,16 @@ class CNCMDeltaNetSidecar(nn.Module):
         w = w / w.sum()
         ar_kl = torch.stack(step_kls).mul(w).sum()
         ar_top1_acc = torch.stack(step_accs).mean()
+        ar_top3_acc = torch.stack(step_top3_accs).mean()
         ar_router_bce = torch.stack(router_bces).mean() if router_bces else h_last.new_zeros(())
-        return ar_kl, ar_top1_acc, ar_router_bce
+        feat_loss = torch.stack(feat_losses).mean() if feat_losses else h_last.new_zeros(())
+        return {
+            "ar_kl": ar_kl,
+            "ar_top1_acc": ar_top1_acc,
+            "ar_top3_acc": ar_top3_acc,
+            "ar_router_bce": ar_router_bce,
+            "feat_loss": feat_loss,
+        }
 
     def forward_train_from_cache(
         self,
@@ -902,17 +1071,19 @@ class CNCMDeltaNetSidecar(nn.Module):
         router_weight: float = 0.2,
         ar_draft_weight: float = 1.5,
         ar_draft_steps: int = 5,
-        self_feed_prob: float = 0.0,
+        self_feed_prob: float | torch.Tensor = 0.0,
+        feat_loss_weight: float = 0.25,
         sensitive_token_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
-        """Complete zero-backprop Stage 2 training step from `OfflineDonorCache` tensors.
+        """Complete zero-backprop Stage 2 training step from `OfflineDonorCache` or online donor taps.
 
         When `concept_weight == 0.0` and `kl_weight == 0.0`, skips Stage-1 encoding and Phase B
-        entirely so 100% of 4L `CNCM-DeltaNet` capacity & speed focuses on the EAGLE-3 AR drafter.
+        entirely so 100% of 4L sidecar capacity & speed focuses on the EAGLE-3 AR drafter.
         """
         prefix_ids = batch["prefix_ids"]
         target_ids = batch["target_ids"]
         prefix_unit_taps = batch["prefix_unit_taps"]
+        target_unit_taps = batch.get("target_unit_taps")
         topk_idx = batch["topk_idx"]
         topk_logprobs = batch["topk_logprobs"]
 
@@ -921,10 +1092,10 @@ class CNCMDeltaNetSidecar(nn.Module):
             x_prefix, state=None, attention_mask=prefix_mask, return_hidden=True
         )
 
-        # EAGLE-3 autoregressive multi-step token drafter loss (shares 4L CNCM-DeltaNet + align_proj!)
+        # EAGLE-3 autoregressive multi-step token drafter loss (shares 4L backbone + align head!)
         run_concept_branch = (float(concept_weight) > 0.0) or (float(kl_weight) > 0.0)
         if ar_draft_weight > 0.0:
-            ar_kl_loss, ar_top1_acc, ar_router_loss = self.forward_ar_draft_loss(
+            ar_res = self.forward_ar_draft_loss(
                 h_last=h_prefix[:, -1:, :],
                 prefix_state=prefix_state,
                 target_ids=target_ids,
@@ -934,22 +1105,37 @@ class CNCMDeltaNetSidecar(nn.Module):
                 donor_lm_head_weight=donor_lm_head_weight,
                 ar_steps=ar_draft_steps,
                 router_weight=float(router_weight) if not run_concept_branch else 0.0,
-                self_feed_prob=float(self_feed_prob),
+                self_feed_prob=self_feed_prob,
+                target_unit_taps=target_unit_taps,
+                feat_loss_weight=float(feat_loss_weight),
             )
+            ar_kl_loss = ar_res["ar_kl"]
+            ar_top1_acc = ar_res["ar_top1_acc"]
+            ar_top3_acc = ar_res["ar_top3_acc"]
+            ar_router_loss = ar_res["ar_router_bce"]
+            feat_loss = ar_res["feat_loss"]
         else:
             ar_kl_loss = h_prefix.new_zeros(())
             ar_top1_acc = h_prefix.new_zeros(())
+            ar_top3_acc = h_prefix.new_zeros(())
             ar_router_loss = h_prefix.new_zeros(())
+            feat_loss = h_prefix.new_zeros(())
 
         if not run_concept_branch:
             zero = h_prefix.new_zeros(())
-            total_loss = float(ar_draft_weight) * ar_kl_loss + float(router_weight) * ar_router_loss
+            total_loss = (
+                float(ar_draft_weight) * ar_kl_loss
+                + float(feat_loss_weight) * feat_loss
+                + float(router_weight) * ar_router_loss
+            )
             return {
                 "loss": total_loss,
                 "concept_loss": zero,
                 "kl_loss": zero,
                 "ar_kl_loss": ar_kl_loss,
                 "ar_top1_acc": ar_top1_acc,
+                "ar_top3_acc": ar_top3_acc,
+                "feat_loss": feat_loss,
                 "router_loss": ar_router_loss,
                 "level_losses": [],
             }
@@ -980,7 +1166,8 @@ class CNCMDeltaNetSidecar(nn.Module):
 
         h_fine = c_out["h_per_level"][-1]  # [B, L, H_sc]
         align_logits = F.linear(
-            self.align_proj(h_fine).to(dtype=donor_lm_head_weight.dtype), donor_lm_head_weight
+            self._project_to_donor_hidden(h_fine).to(dtype=donor_lm_head_weight.dtype),
+            donor_lm_head_weight,
         )
         kl_loss = (
             sparse_topk_tail_kl_loss(align_logits, topk_idx, topk_logprobs)
@@ -1008,6 +1195,7 @@ class CNCMDeltaNetSidecar(nn.Module):
             float(concept_weight) * concept_loss
             + float(kl_weight) * kl_loss
             + float(ar_draft_weight) * ar_kl_loss
+            + float(feat_loss_weight) * feat_loss
             + float(router_weight) * router_loss
         )
         return {
@@ -1016,6 +1204,8 @@ class CNCMDeltaNetSidecar(nn.Module):
             "kl_loss": kl_loss,
             "ar_kl_loss": ar_kl_loss,
             "ar_top1_acc": ar_top1_acc,
+            "ar_top3_acc": ar_top3_acc,
+            "feat_loss": feat_loss,
             "router_loss": router_loss,
             "level_losses": c_out["level_losses"],
         }
@@ -1186,6 +1376,31 @@ class CNCMDeltaNetSidecar(nn.Module):
             "exact_mode_probs": exact_probs,
         }
 
+    @staticmethod
+    def _select_kv_columns(
+        past_key_values: Optional[Sequence[LayerKV]],
+        keep_cols: torch.Tensor,
+    ) -> Optional[List[LayerKV]]:
+        if past_key_values is None:
+            return None
+        out: List[LayerKV] = []
+        for entry in past_key_values:
+            if isinstance(entry, QuantizedKV):
+                idx = keep_cols.to(device=entry.k_int8.device, dtype=torch.long)
+                out.append(
+                    QuantizedKV(
+                        k_int8=entry.k_int8.index_select(2, idx),
+                        k_scale=entry.k_scale.index_select(2, idx),
+                        v_int8=entry.v_int8.index_select(2, idx),
+                        v_scale=entry.v_scale.index_select(2, idx),
+                    )
+                )
+            else:
+                k, v = entry
+                idx = keep_cols.to(device=k.device, dtype=torch.long)
+                out.append((k.index_select(2, idx), v.index_select(2, idx)))
+        return out
+
     @torch.no_grad()
     def draft_ar_from_state(
         self,
@@ -1197,9 +1412,10 @@ class CNCMDeltaNetSidecar(nn.Module):
         draft_horizon: int = 5,
         temperature: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
-        """Autoregressively draft `draft_horizon` exact-order tokens on a cloned `584 KB` state (0 donor FLOPs)."""
+        """Autoregressively draft `draft_horizon` exact-order tokens on a cloned state (0 donor FLOPs)."""
         roll_state = self.snapshot_state(prefix_state)
         h_cur = h_last
+        h_anchor = h_last
         w_dtype = self.self_step_proj.weight.dtype
 
         ids_list: List[torch.Tensor] = []
@@ -1207,11 +1423,11 @@ class CNCMDeltaNetSidecar(nn.Module):
         for m in range(max(1, int(draft_horizon))):
             if m > 0:
                 svd_tok = self.concept_tokenizer.project_tokens_svd(ids_list[-1], donor_embed_weight).to(dtype=w_dtype)
-                x_m = self.fusion_norm(self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok))
+                x_m = self._build_rollout_step_input(h_cur, svd_tok, h_anchor=h_anchor)
                 h_cur, roll_state = self.run_phase_a_prefix(x_m, state=roll_state, return_hidden=True)
 
             lg_m = F.linear(
-                self.align_proj(self.final_norm(h_cur)).to(dtype=donor_lm_head_weight.dtype),
+                self._project_to_donor_hidden(self.final_norm(h_cur)).to(dtype=donor_lm_head_weight.dtype),
                 donor_lm_head_weight,
             )  # [B, 1, V]
             if temperature <= 0.0:
@@ -1228,6 +1444,156 @@ class CNCMDeltaNetSidecar(nn.Module):
         }
 
     @torch.no_grad()
+    def draft_tree_from_state(
+        self,
+        h_last: torch.Tensor,
+        prefix_state: Sequence[DeltaNetLayerState],
+        donor_embed_weight: torch.Tensor,
+        donor_lm_head_weight: torch.Tensor,
+        *,
+        max_depth: int = 5,
+        tree_width: int = 3,
+        max_tree_nodes: int = 15,
+    ) -> Dict[str, Any]:
+        """EAGLE-2/3 Dynamic Top-K Draft Tree builder using batched parallel sidecar beams (0 donor FLOPs).
+
+        Node `0` represents the verified root `pending_tok` (depth `0`). Returns nodes `1..N`
+        (`N <= max_tree_nodes`) with exact `parents` (`0..N`), `depths` (`0..N`), `token_ids` (`N`),
+        `children_map`, and `[1 + N, 1 + N]` boolean `ancestor_mask` for single-pass donor verification.
+        """
+        device = h_last.device
+        vocab_sz = int(donor_lm_head_weight.shape[0])
+        w_dtype = self.self_step_proj.weight.dtype
+        depth_lim = max(1, int(max_depth))
+        k_width = max(1, min(int(tree_width), vocab_sz))
+        node_cap = max(1, int(max_tree_nodes))
+
+        # Root logits (predicting depth 1 children of node 0)
+        lg_0 = F.linear(
+            self._project_to_donor_hidden(self.final_norm(h_last)).to(dtype=donor_lm_head_weight.dtype),
+            donor_lm_head_weight,
+        )  # [1, 1, V]
+        lp_0 = F.log_softmax(lg_0[0, 0].float(), dim=-1)
+        k0 = min(k_width, node_cap, vocab_sz)
+        vals0, idx0 = torch.topk(lp_0, k=k0, dim=-1)
+
+        node_tokens: List[int] = []
+        parents: List[int] = [0]  # dummy self-parent for root 0
+        depths: List[int] = [0]
+        children_map: Dict[int, Dict[int, int]] = {0: {}}
+
+        # Frontier entries: (tree_node_idx, token_id, cum_logprob, h_prev [1,1,H], state_list [B=1])
+        frontier: List[Tuple[int, int, float, torch.Tensor, List[DeltaNetLayerState]]] = []
+        base_snap = self.snapshot_state(prefix_state)
+        for j in range(k0):
+            tid = int(idx0[j].item())
+            clp = float(vals0[j].item())
+            n_idx = 1 + len(node_tokens)
+            node_tokens.append(tid)
+            parents.append(0)
+            depths.append(1)
+            children_map[0][tid] = n_idx
+            children_map[n_idx] = {}
+            frontier.append((n_idx, tid, clp, h_last, base_snap))
+
+        for cur_d in range(1, depth_lim):
+            if len(node_tokens) >= node_cap or not frontier:
+                break
+            frontier.sort(key=lambda item: item[2], reverse=True)
+            active = frontier[: min(k_width, len(frontier))]
+            b_beam = len(active)
+
+            prev_toks = torch.tensor(
+                [[it[1]] for it in active], device=device, dtype=torch.long
+            )  # [B_beam, 1]
+            h_prev_b = torch.cat([it[3] for it in active], dim=0)  # [B_beam, 1, H_sc]
+
+            stacked_state: List[DeltaNetLayerState] = []
+            for l_idx in range(len(prefix_state)):
+                rec_cat = torch.cat([it[4][l_idx].recurrent_state for it in active], dim=0)
+                conv_cat = torch.cat([it[4][l_idx].conv_state for it in active], dim=0)
+                vm_first = active[0][4][l_idx].valid_mask
+                vm_cat = (
+                    torch.cat([it[4][l_idx].valid_mask for it in active], dim=0)  # type: ignore[arg-type]
+                    if vm_first is not None
+                    else None
+                )
+                stacked_state.append(
+                    DeltaNetLayerState(
+                        recurrent_state=rec_cat,
+                        conv_state=conv_cat,
+                        seen_tokens=active[0][4][l_idx].seen_tokens,
+                        valid_mask=vm_cat,
+                    )
+                )
+
+            svd_tok = self.concept_tokenizer.project_tokens_svd(prev_toks, donor_embed_weight).to(dtype=w_dtype)
+            x_m = self._build_rollout_step_input(
+                h_prev_b, svd_tok, h_anchor=h_last.expand(b_beam, -1, -1)
+            )
+            h_next, next_state = self.run_phase_a_prefix(x_m, state=stacked_state, return_hidden=True)
+            lg_m = F.linear(
+                self._project_to_donor_hidden(self.final_norm(h_next)).to(dtype=donor_lm_head_weight.dtype),
+                donor_lm_head_weight,
+            )  # [B_beam, 1, V]
+            lp_m = F.log_softmax(lg_m[:, 0, :].float(), dim=-1)  # [B_beam, V]
+
+            kc = min(k_width, vocab_sz)
+            vals_c, idx_c = torch.topk(lp_m, k=kc, dim=-1)  # [B_beam, kc]
+
+            cands: List[Tuple[float, int, int]] = []  # (cum_lp, beam_slot, tok_id)
+            for b_i in range(b_beam):
+                base_lp = active[b_i][2]
+                for c_j in range(kc):
+                    cands.append(
+                        (
+                            base_lp + float(vals_c[b_i, c_j].item()),
+                            b_i,
+                            int(idx_c[b_i, c_j].item()),
+                        )
+                    )
+            cands.sort(key=lambda item: item[0], reverse=True)
+            rem_slots = node_cap - len(node_tokens)
+            chosen = cands[:rem_slots]
+
+            # Cache single-beam state slices only for beams that spawned chosen children
+            beam_slices: Dict[int, Tuple[torch.Tensor, List[DeltaNetLayerState]]] = {}
+            next_frontier: List[Tuple[int, int, float, torch.Tensor, List[DeltaNetLayerState]]] = []
+            for clp, b_i, tid in chosen:
+                parent_node = active[b_i][0]
+                if tid in children_map[parent_node]:
+                    continue
+                if b_i not in beam_slices:
+                    sel = torch.tensor([b_i], device=device, dtype=torch.long)
+                    st_slice = [st_l.select_batch(sel) for st_l in next_state]
+                    beam_slices[b_i] = (h_next[b_i : b_i + 1], st_slice)
+                h_sl, st_sl = beam_slices[b_i]
+                n_idx = 1 + len(node_tokens)
+                node_tokens.append(tid)
+                parents.append(parent_node)
+                depths.append(cur_d + 1)
+                children_map[parent_node][tid] = n_idx
+                children_map[n_idx] = {}
+                next_frontier.append((n_idx, tid, clp, h_sl, st_sl))
+            frontier = next_frontier
+
+        total_q = 1 + len(node_tokens)
+        anc = torch.zeros((total_q, total_q), device=device, dtype=torch.bool)
+        anc[0, 0] = True
+        for i in range(1, total_q):
+            anc[i] = anc[parents[i]]
+            anc[i, i] = True
+
+        return {
+            "draft_ids": torch.tensor([node_tokens], device=device, dtype=torch.long),
+            "depths": torch.tensor(depths, device=device, dtype=torch.long),
+            "parents": parents,
+            "children_map": children_map,
+            "ancestor_mask": anc,
+            "max_depth_built": max(depths) if depths else 0,
+        }
+
+    @torch.no_grad()
     def generate_speculative_lossless(
         self,
         donor: FrozenDonorRunner,
@@ -1237,16 +1603,21 @@ class CNCMDeltaNetSidecar(nn.Module):
         draft_horizon: Optional[int] = None,
         max_concept_level: Optional[int] = None,
         draft_mode: str = "ar",
+        tree_width: int = 3,
+        max_tree_nodes: int = 15,
         temperature: float = 0.0,
         eos_token_id: Optional[int] = None,
         quantize_donor_kv: bool = False,
     ) -> Dict[str, Any]:
         """100%-Lossless EAGLE-3-Shifted Speculative Decoding with zero redundant donor passes.
 
-        Supports `draft_mode="ar"` (EAGLE-3 autoregressive drafter on 4L `CNCM-DeltaNet` state for
-        high acceptance) or `draft_mode="concept"` (coarse-to-fine Concept Block-AR drafter).
+        Supports:
+          - `draft_mode="tree"`: EAGLE-2/3 dynamic top-K draft tree verified in 1 donor pass
+            (highest step acceptance, 100% bit-exact greedy parity to `donor.generate_exact`).
+          - `draft_mode="ar"`: single-chain EAGLE-3 autoregressive drafter.
+          - `draft_mode="concept"`: coarse-to-fine Concept Block-AR drafter.
         At `temperature == 0.0`, output token IDs are **mathematically bit-identical** to
-        `donor.generate_exact(prompt_ids, max_new_tokens)` while sidecar uses `0 MB` KV cache.
+        `donor.generate_exact(prompt_ids, max_new_tokens)` while sidecar uses O(1) state.
         """
         if prompt_ids.shape[0] != 1:
             raise ValueError("generate_speculative_lossless supports batch_size=1 edge decode")
@@ -1254,7 +1625,7 @@ class CNCMDeltaNetSidecar(nn.Module):
             return {"token_ids": prompt_ids, "accepted_tokens": 0, "drafted_tokens": 0, "verify_steps": 0}
 
         eos = self.cfg.eos_token_id if eos_token_id is None else int(eos_token_id)
-        default_h = 5 if draft_mode == "ar" else self.cfg.chunk_size
+        default_h = 5 if draft_mode in ("ar", "tree") else self.cfg.chunk_size
         horizon = min(
             self.cfg.chunk_size,
             max(1, int(draft_horizon) if draft_horizon is not None else default_h),
@@ -1303,7 +1674,116 @@ class CNCMDeltaNetSidecar(nn.Module):
             rem = max_new_tokens - len(gen_tokens)
             cur_m = min(horizon, rem)
 
-            if draft_mode == "ar":
+            if draft_mode == "tree" and temperature <= 0.0:
+                tree_res = self.draft_tree_from_state(
+                    h_last,
+                    sc_state,
+                    donor_emb_w,
+                    donor_head_w,
+                    max_depth=cur_m,
+                    tree_width=tree_width,
+                    max_tree_nodes=max_tree_nodes,
+                )
+                tree_ids = tree_res["draft_ids"]              # [1, N]
+                n_nodes = int(tree_ids.shape[1])
+                eff_depth = max(1, int(tree_res["max_depth_built"]))
+                total_drafted += eff_depth
+
+                verify_in = torch.cat([pending_tok, tree_ids], dim=1)  # [1, 1 + N]
+                prior_kv_len = get_kv_seq_len(donor_kv)
+                pos_ids = (prior_kv_len + tree_res["depths"]).unsqueeze(0)  # [1, 1 + N]
+
+                q_len = 1 + n_nodes
+                kv_len = prior_kv_len + q_len
+                if prior_kv_len > 0:
+                    past_true = torch.ones((q_len, prior_kv_len), device=prompt_ids.device, dtype=torch.bool)
+                    allowed_2d = torch.cat([past_true, tree_res["ancestor_mask"]], dim=1)
+                else:
+                    allowed_2d = tree_res["ancestor_mask"]
+                self_cols = prior_kv_len + torch.arange(q_len, device=prompt_ids.device, dtype=torch.long)
+                tree_mask = _bool_to_additive_mask(
+                    allowed_2d.unsqueeze(0).unsqueeze(0),
+                    dtype=donor_emb_w.dtype,
+                    self_col_indices=self_cols,
+                )
+
+                v_out = donor.forward_with_taps(
+                    verify_in,
+                    past_key_values=donor_kv,
+                    use_cache=True,
+                    quantize_kv=quantize_donor_kv,
+                    position_ids=pos_ids,
+                    custom_attn_mask=tree_mask,
+                )
+                verify_steps += 1
+                v_logits = v_out["logits"].float()  # [1, 1 + N, V]
+                v_taps = v_out["unit_taps"]         # [1, 1 + N, 3, H_donor]
+
+                children_map = tree_res["children_map"]
+                cur_node = 0
+                accepted_nodes: List[int] = []
+                accepted_toks: List[int] = []
+                bonus_id_opt: Optional[int] = None
+                hit_eos = False
+
+                for _ in range(cur_m):
+                    gold = int(v_logits[0, cur_node, :].argmax(dim=-1).item())
+                    child_idx = children_map.get(cur_node, {}).get(gold)
+                    if child_idx is not None:
+                        cur_node = child_idx
+                        accepted_nodes.append(child_idx)
+                        accepted_toks.append(gold)
+                        gen_tokens.append(gold)
+                        if eos >= 0 and gold == eos:
+                            hit_eos = True
+                            break
+                        if len(gen_tokens) >= max_new_tokens:
+                            break
+                    else:
+                        bonus_id_opt = gold
+                        break
+
+                n_acc = len(accepted_nodes)
+                total_accepted += n_acc
+
+                keep_rel = [0] + accepted_nodes
+                if prior_kv_len > 0:
+                    keep_cols = torch.cat(
+                        [
+                            torch.arange(prior_kv_len, device=prompt_ids.device, dtype=torch.long),
+                            torch.tensor([prior_kv_len + idx for idx in keep_rel], device=prompt_ids.device, dtype=torch.long),
+                        ],
+                        dim=0,
+                    )
+                else:
+                    keep_cols = torch.tensor(keep_rel, device=prompt_ids.device, dtype=torch.long)
+
+                donor_kv = self._select_kv_columns(v_out["past_key_values"], keep_cols)
+                if hit_eos or len(gen_tokens) >= max_new_tokens:
+                    break
+
+                if bonus_id_opt is None:
+                    bonus_id = int(v_logits[0, cur_node, :].argmax(dim=-1).item())
+                else:
+                    bonus_id = bonus_id_opt
+                bonus_tok = torch.tensor([[bonus_id]], device=prompt_ids.device, dtype=torch.long)
+                gen_tokens.append(bonus_id)
+
+                tap_indices = torch.tensor(keep_rel, device=v_taps.device, dtype=torch.long)
+                commit_taps = v_taps.index_select(1, tap_indices)
+                commit_ids = torch.tensor(
+                    [accepted_toks + [bonus_id]], device=prompt_ids.device, dtype=torch.long
+                )
+                h_commit, sc_state = self.commit_shifted_step(
+                    commit_taps, commit_ids, sc_state, donor_emb_w, return_hidden=True
+                )
+                h_last = h_commit[:, -1:, :]
+                pending_tok = bonus_tok
+                if eos >= 0 and bonus_id == eos:
+                    break
+                continue
+
+            if draft_mode in ("ar", "tree"):
                 draft_res = self.draft_ar_from_state(
                     h_last,
                     sc_state,
@@ -1337,7 +1817,7 @@ class CNCMDeltaNetSidecar(nn.Module):
             v_taps = v_out["unit_taps"]         # [1, 1 + cur_m, 3, H_donor]
 
             n_acc = 0
-            bonus_tok: Optional[torch.Tensor] = None
+            bonus_tok = None
             hit_eos = False
 
             for j in range(cur_m):
@@ -1410,6 +1890,7 @@ class CNCMDeltaNetSidecar(nn.Module):
             "accepted_tokens": total_accepted,
             "drafted_tokens": total_drafted,
             "acceptance_rate": float(total_accepted) / float(max(1, total_drafted)),
+            "tokens_per_verify": float(len(gen_tokens[:max_new_tokens])) / float(max(1, verify_steps + 1)),
             "verify_steps": verify_steps,
             "sidecar_state_bytes": self.state_nbytes(sc_state),
             "draft_mode": draft_mode,
@@ -1427,15 +1908,7 @@ class CNCMDeltaNetSidecar(nn.Module):
         exact_router_threshold: float = 0.65,
         eos_token_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Nucleus-Verified EAGLE-3 Ultra Mode (zero gibberish, fast prose + exact sensitive spans).
-
-        Drafts `draft_horizon` tokens with the 4-layer `CNCM-DeltaNet` AR drafter, runs 1 batched
-        donor verify pass, and accepts each drafted token whenever:
-          - `cand == donor_argmax` (exact), OR
-          - `router_gate` says prose is safe (`exact_prob < exact_router_threshold`) AND
-            `p_donor(cand) >= ultra_prob_ratio * p_donor_max` (high-probability valid paraphrase!).
-        Any off-distribution token is immediately rejected and replaced with the exact donor token.
-        """
+        """Nucleus-Verified EAGLE-3 Ultra Mode (zero gibberish, fast prose + exact sensitive spans)."""
         if prompt_ids.shape[0] != 1:
             raise ValueError("generate_ultra_precise supports batch_size=1")
         if max_new_tokens <= 0:
@@ -1477,16 +1950,17 @@ class CNCMDeltaNetSidecar(nn.Module):
             # Draft `cur_m` tokens + collect router exact-mode probabilities on each step
             roll_state = self.snapshot_state(sc_state)
             h_cur = h_last
+            h_anchor = h_last
             w_dtype = self.self_step_proj.weight.dtype
             d_ids_list: List[torch.Tensor] = []
             router_probs: List[float] = []
             for m in range(cur_m):
                 if m > 0:
                     svd_tok = self.concept_tokenizer.project_tokens_svd(d_ids_list[-1], donor_emb_w).to(dtype=w_dtype)
-                    x_m = self.fusion_norm(self.self_step_proj(h_cur) + self.tok_in_proj(svd_tok))
+                    x_m = self._build_rollout_step_input(h_cur, svd_tok, h_anchor=h_anchor)
                     h_cur, roll_state = self.run_phase_a_prefix(x_m, state=roll_state, return_hidden=True)
                 h_n = self.final_norm(h_cur)
-                lg_m = F.linear(self.align_proj(h_n).to(dtype=donor_head_w.dtype), donor_head_w)
+                lg_m = F.linear(self._project_to_donor_hidden(h_n).to(dtype=donor_head_w.dtype), donor_head_w)
                 d_ids_list.append(lg_m.float().argmax(dim=-1))
                 router_probs.append(float(torch.sigmoid(self.router_gate.predict_exact_mode_logits(h_n)).item()))
 

@@ -81,7 +81,7 @@ def _run_once(
         )
         return
 
-    draft_mode = "concept" if mode == "concept" else "ar"
+    draft_mode = mode if mode in ("concept", "tree") else "ar"
     res = sidecar.generate_speculative_lossless(
         donor,
         p_ids,
@@ -111,8 +111,8 @@ def main() -> None:
     ap.add_argument("--donor", type=str, default=r"smol360_exports\v4_smol360_moe_concept14k.safetensors")
     ap.add_argument("--sidecar", type=str, default=r"sidecar_out_v3\llama_L16.sidecar.gguf")
     ap.add_argument("--tokenizer", type=str, default=r"smol360_exports\smollm2_instruct_tokenizer.json")
-    ap.add_argument("--mode", type=str, default="ar", choices=["ar", "exact", "concept", "ultra"])
-    ap.add_argument("--max-tokens", type=int, default=96)
+    ap.add_argument("--mode", type=str, default="ar", choices=["ar", "tree", "exact", "concept", "ultra"])
+    ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--raw", action="store_true", help="Do not wrap prompt in ChatML tags")

@@ -86,3 +86,58 @@ Custom linear attention designed specifically for CNCM (zero Triton/CUDA lock-in
 | **Re-exporting & hosting custom 550 MB–1 GB grafted GGUFs per model** | **Retired for Path A** | Users load official unmodified GGUFs + tiny `~10–25 MB` plug-in `.sidecar.gguf` |
 | **Full-trunk Stage 1 + Stage 2 unfreeze for donor models** | **Simplified** | Path A trains only the 4L sidecar + head against cached Top-K donor logits (0% forgetting; joint unfreeze only for from-scratch CNCM) |
 | **Extra KV cache allocation for the Concept Sidecar** | **Eliminated** | `CNCM-DeltaNet` sidecar uses $O(1)$ fixed state (`~2–4 MB`) even at 32K context |
+
+---
+
+## 7. Novel Architecture Upgrades (2025–2026 Research-Backed)
+
+1. **Scale-Aware Mixture-of-Recursions (MoR)** *(inspired by MoR, arXiv:2507.10524)*:
+   - *Solves our `7×3` vs `7×1` looping negative result:* Instead of uniform 3× looping across all scales, dynamically route coarse scales (`L0..L2`) to **1 loop** and fine/hard scales (`L5..L7`) to **2–3 loops**. Cuts redundant FLOPs/KV by **30%–50%** with zero added weight memory.
+2. **Confidence-Based Scale Jumping (Dynamic $K$ per Chunk)** *(inspired by Fast-dLLM v2 / Dynamic Early Exit)*:
+   - When `FactorizedConceptHead` entropy at `L2` is below threshold on easy prose, skip `L3..L4` and jump directly to `L5 → L7` for a parameter-free **`1.5×–2.0×`** extra speedup.
+3. **Blurring the Block Boundaries (B3) / Pipelined Cross-Chunk Speculation**:
+   - Begin `Chunk t+1`'s coarse sketch (`L0..L1`) in the same forward pass once `Chunk t` reaches `L4..L5`, removing block-boundary stalls on iGPU/NPU.
+4. **CoDiLA-Style Micro-AR Local Coherence Refiner** *(OpenReview 2026)*:
+   - Append a tiny 1-layer sliding-window (`w=4`, `~1–2M` params) local AR refiner over Stage 1 `L7` latents to eliminate intra-block grammar/syntax incoherence without slowing the main backbone.
+5. **Asymmetric Bit-Width Routing (1.58-Bit Ternary + SpinQuant INT4)**:
+   - Use **1.58-bit `BitLinear`** (`{-1, 0, +1}`, addition-only) on heavy FFN and fine-scale refinement layers while keeping Attention, Coarse (`L0..L2`), and Exact-AR projections in **Hadamard/SpinQuant INT4** (`<7 MB` `nano`, lower heat & battery draw).
+6. **Cross-Layer KV Sharing + Low-Rank Latent KV (MLA / MoDA)** *(arXiv:2603.15619)*:
+   - Compress the remaining 25% Softmax GQA layers inside Path B's 3:1 Hybrid `CNCM-DeltaNet` trunk for **`90%+`** total KV RAM reduction (enabling 32K context on 4 GB phones).
+
+- **বাংলা সারমর্ম:** `Scale-Aware MoR` (লুপিং সমস্যা সমাধান), `Scale Jumping` (সহজ লেখায় বাড়তি ১.৫×–২× গতি), `B3 Pipelined Chunks`, `CoDiLA Micro-AR Refiner` (গ্রামার পলিশ), `1.58-bit + INT4` মিক্সড প্রিসিশন, এবং `Cross-Layer/Latent KV` যোগ করলে CNCM এজ ডিভাইসে আরও দ্রুত ও শক্তিশালী হবে।
+
+---
+
+## 8. Pinned / Resident Sidecar Acceleration in `cncm-rs` (Laptop & Mobile)
+
+Because a `q4_0` Path A sidecar is only **`13–50 MB`**, `cncm-rs` can pin ("freeze") it close to compute:
+1. **CPU L3 Cache Residency & Pinning:** Pin pre-packed SIMD-aligned (`AVX-VNNI` / `ARM NEON`) sidecar weights via `VirtualLock` (Windows) / `mlock` (Linux/Android) with pre-allocated zero-malloc scratchpads so drafting completes in **`~1–2 ms`** mostly inside L3 cache.
+2. **Heterogeneous Split (Donor on `wgpu` + Sidecar Pinned on CPU):** Avoids small-kernel GPU dispatch overhead for the 4L sidecar and allows CPU/GPU overlap when verifying `1.7B–4B` donors.
+3. **Zero-Copy GPU-Resident Mode:** When both donor and sidecar run on `wgpu`, keep donor taps (`L16+L24+L32`) and sidecar state `S_prefix` (`~2–4 MB`) resident in GPU buffers inside a single command encoder (zero CPU↔GPU copies).
+4. **Mobile ARM Optimizations:** Exploit Android/iOS **Unified Memory (UMA)** for zero-copy CPU↔GPU handoff, plus `sched_setaffinity` **Big-Core pinning (Cortex-X / A7xx)** + `mlock` to prevent Efficiency-core slowdowns and reduce LPDDR thermal throttling.
+
+- **বাংলা সারমর্ম:** `cncm-rs`-এ ছোট `13–50 MB` সাইডকারকে `VirtualLock`/`mlock` দিয়ে CPU L3 ক্যাশে (অথবা GPU বাফারে zero-copy) ফ্রিজ রাখলে এবং মোবাইলে Unified Memory + Big-Core pinning ব্যবহার করলে ল্যাটেন্সি ও ফোন গরম হওয়া দুটোই অনেক কমবে।
+
+---
+
+## 9. Recommended Open Donor Roster & Training-Cost Playbook
+
+### A. Precision & Format Contract
+- **Training (Kaggle TPU / GPU):** Load frozen donor in **HuggingFace `BF16`** (or 4-bit NF4 for T4 offline cache); Stage 1 stays FP32.
+- **Edge Deployment (`cncm-rs`):** Run unmodified donor in **GGUF INT4 (`Q4_K_M` / `Q4_0`)** paired with **`q4_0` `.sidecar.gguf`**.
+
+### B. Hardware-Tiered Donor Matrix
+| Target Hardware | Recommended Donor(s) | Donor (`Q4_K_M`) + Sidecar | Support Status |
+|---|---|---|---|
+| **4 GB Budget Android** | `SmolLM2-360M-Instruct`, `Qwen/Qwen3-0.6B`, `Llama-3.2-1B-Instruct` | `~250–700 MB` + `~13–18 MB` | Out-of-the-box (`llama`/`qwen3`) |
+| **6–8 GB Phone / Laptop Balance** | **`Qwen/Qwen3-1.7B`**, `Qwen2.5-Coder-1.5B-Instruct` | `~1.0–1.1 GB` + `~25 MB` | Out-of-the-box (`qwen3`/`qwen2`) |
+| **8–16 GB Laptop / 12+ GB Phone** | **`Qwen/Qwen3-4B`**, `Qwen2.5-Coder-3B-Instruct`, `SmolLM3-3B` | `~1.9–2.5 GB` + `~40–60 MB` | Out-of-the-box (`qwen3`/`qwen2`/`llama`); projected `2.2×–3.2×` lossless prose / `3.0×–4.5×` code speedup |
+| **Custom-Arch Donors** | `XHToken/Spark-X2.5-4B` (`spark2_5`: 3:1 SWA + headwise gate + dual RoPE), `Phi-4-mini` | `~2.4–2.5 GB` + `~45–60 MB` | Needs ~30–50L `trust_remote_code=True` tap wrapper in `cncm/donor.py` (+ `spark2_5` ops in `cncm-rs`) |
+
+### C. Training-Cost Reduction Playbook (`10×–30×` Cheaper)
+1. **Path A Sidecar + Offline Hidden Cache (`15×–30×` savings):** Train only the 4L sidecar (~1–2 free TPU sessions, or ~10–30 min on T4 with cached taps) instead of 100+ hour from-scratch pretraining; warm-start across same-family fine-tunes (`Base → Instruct/Coder`).
+2. **SVD Frozen Stage 1 (`18×` smaller)** + **Step-0 Ridge Warm-Start** (`torch.linalg.lstsq`).
+3. **Chunk-Length Curriculum (`L=16 → 32 → 64`):** Cuts from-scratch Stage 2 attention FLOPs by `2×–3×`.
+4. **High-Quality SeqKD Data + Single-Seed (`42`) with Wilson/Bootstrap 95% CIs (`3×` cheaper)** on free Kaggle T4×2 / TPU v5e-8.
+
+- **বাংলা সারমর্ম:** ট্রেনিংয়ে ডোনার `BF16` আর এজে `GGUF Q4_K_M/Q4_0`; সেরা রেডিমেড ডোনার **`Qwen3-1.7B`** (ফোন+ল্যাপটপ) ও **`Qwen3-4B`** (ল্যাপটপ ফ্ল্যাগশিপ)। `Spark-X2.5-4B`-এর জন্য `donor.py`-এ ছোট `trust_remote_code` wrapper লাগবে। অফলাইন ক্যাশ, SVD Stage-1, Ridge warm-start, ও `L=16→32→64` কারিকুলামে ট্রেনিং খরচ ১০×–৩০× কমানো যাবে।

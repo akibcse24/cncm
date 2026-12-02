@@ -21,6 +21,7 @@ import gc
 import json
 import math
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -299,14 +300,50 @@ def _preflight_check_tpu_env() -> None:
         print(f"[SIDECAR-TPU PREFLIGHT WARN] {type(exc).__name__}: {exc}", flush=True)
 
 
+def _resolve_hf_token() -> Optional[str]:
+    """Resolve the HF token from arg -> env -> `.env` -> `/kaggle/input/hf_token.txt` -> Kaggle Secrets.
+
+    Script kernels on Kaggle cannot read `kaggle_secrets`, but a private dataset
+    mounted at `/kaggle/input` CAN carry an `hf_token.txt` file, so this falls
+    back to `ckpt.resolve_hf_token()` (which scans that path).
+    """
+    for var in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        tok = os.environ.get(var)
+        if tok and tok.strip():
+            return tok.strip()
+    try:
+        from ckpt import resolve_hf_token  # type: ignore[import-not-found]
+
+        tok = resolve_hf_token()
+        if tok and str(tok).strip():
+            return str(tok).strip()
+    except Exception:
+        pass
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
+
+        tok = UserSecretsClient().get_secret("HF_TOKEN")
+        if tok and str(tok).strip():
+            return str(tok).strip()
+    except Exception:
+        pass
+    return None
+
+
 def _upload_hf_if_configured(file_path: Path, hf_repo: str, stage_key: str) -> None:
     if not hf_repo or hf_repo.lower() == "none":
         return
-    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    tok = _resolve_hf_token()
     if not tok:
+        print(
+            "      [HF SYNC WARN] No HF token found (env / .env / /kaggle/input/hf_token.txt / Kaggle Secrets) - "
+            "skipping upload.",
+            flush=True,
+        )
         return
     try:
         from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
         api = HfApi(token=tok.strip())
         api.upload_file(
             path_or_fileobj=str(file_path),
@@ -352,18 +389,27 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
     donor_emb_w = donor.embed_tokens.weight.detach()
     donor_head_w = donor.lm_head.weight.detach()
 
-    sc_cfg = SidecarConfig.from_donor(
-        donor.cfg,
-        chunk_size=int(args.chunk_size),
-        sidecar_layers=int(args.sidecar_layers),
-    )
+    resume_path_str = str(args.resume_sidecar or "").strip()
+    loaded_sc: Optional[CNCMDeltaNetSidecar] = None
+    if resume_path_str and Path(resume_path_str).exists():
+        loaded_sc = load_sidecar_gguf(resume_path_str, device="cpu")
+        sc_cfg = loaded_sc.cfg
+    else:
+        use_super = bool(args.super_arch) and not bool(args.legacy_arch)
+        h_override = int(args.sidecar_hidden_size) if int(args.sidecar_hidden_size) > 0 else None
+        sc_cfg = SidecarConfig.from_donor(
+            donor.cfg,
+            chunk_size=int(args.chunk_size),
+            sidecar_layers=int(args.sidecar_layers),
+            sidecar_hidden_size=h_override,
+            super_arch=use_super,
+            swa_window=int(args.swa_window),
+        )
     svd_proj = compute_svd_projection(donor_emb_w.float().cpu(), sc_cfg.d_vq)
     s1_tok = SVDConceptTokenizer(sc_cfg, svd_proj=svd_proj)
     sidecar = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=s1_tok)
 
-    resume_path_str = str(args.resume_sidecar or "").strip()
-    if resume_path_str and Path(resume_path_str).exists():
-        loaded_sc = load_sidecar_gguf(resume_path_str, device="cpu")
+    if loaded_sc is not None:
         sidecar.load_state_dict(loaded_sc.state_dict(), strict=True)
         del loaded_sc
         if is_master:
@@ -515,6 +561,9 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
             run_ids = seq_ids[:, :-1]
             res = donor.forward_with_taps(run_ids, use_cache=False)
             p_taps = res["unit_taps"][:, :prefix_len, :, :]
+            # Shifted ground-truth donor taps at `[prefix_len - 1 .. prefix_len + chunk_size - 2]`
+            # supervise `self_step_proj(h_m)` directly (EAGLE-3 / HASS feature consistency loss, 0 extra FLOPs!)
+            t_taps = res["unit_taps"][:, prefix_len - 1 : prefix_len + chunk_size - 1, :, :]
             tgt_logits = res["logits"][:, prefix_len - 1 : prefix_len - 1 + chunk_size, :].float()
             lse = torch.logsumexp(tgt_logits, dim=-1, keepdim=True)
             tk_vals, tk_indices = torch.topk(tgt_logits, k=eff_topk, dim=-1)
@@ -523,14 +572,16 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
             "prefix_ids": seq_ids[:, :prefix_len],
             "target_ids": seq_ids[:, prefix_len:],
             "prefix_unit_taps": p_taps,
+            "target_unit_taps": t_taps,
             "topk_idx": tk_indices,
             "topk_logprobs": tk_logprobs,
         }
 
-    def _eval_val() -> Tuple[float, float, float]:
+    def _eval_val() -> Tuple[float, float, float, float]:
         sidecar.eval()
         v_kls: List[float] = []
         v_accs: List[float] = []
+        v_top3s: List[float] = []
         v_cons: List[float] = []
         with torch.no_grad():
             for v_seq in val_loader:
@@ -547,30 +598,48 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                     ar_draft_weight=max(ar_w, 1e-6),
                     ar_draft_steps=int(args.ar_draft_steps),
                     self_feed_prob=0.0,
+                    feat_loss_weight=float(args.feat_loss_weight),
                 )
                 if use_xla:
                     _xla_sync()
-                v_kls.append(float(vo["ar_kl_loss"].detach().cpu().item()))
-                v_accs.append(float(vo["ar_top1_acc"].detach().cpu().item()))
-                v_cons.append(float(vo["concept_loss"].detach().cpu().item()))
+                vk = float(vo["ar_kl_loss"].detach().cpu().item())
+                va = float(vo["ar_top1_acc"].detach().cpu().item())
+                vt3 = float(vo["ar_top3_acc"].detach().cpu().item())
+                vc = float(vo["concept_loss"].detach().cpu().item())
+                if math.isfinite(vk):
+                    v_kls.append(vk)
+                if math.isfinite(va):
+                    v_accs.append(va)
+                if math.isfinite(vt3):
+                    v_top3s.append(vt3)
+                if math.isfinite(vc):
+                    v_cons.append(vc)
                 if len(v_kls) >= 8:
                     break
         sidecar.train(True)
         return (
-            sum(v_kls) / max(1, len(v_kls)),
-            sum(v_accs) / max(1, len(v_accs)),
-            sum(v_cons) / max(1, len(v_cons)),
+            sum(v_kls) / max(1, len(v_kls)) if v_kls else float("nan"),
+            sum(v_accs) / max(1, len(v_accs)) if v_accs else 0.0,
+            sum(v_top3s) / max(1, len(v_top3s)) if v_top3s else 0.0,
+            sum(v_cons) / max(1, len(v_cons)) if v_cons else float("nan"),
         )
 
     best_val_acc = -1.0
+    best_val_tree_acc = -1.0
     best_score = -1e9
     last_val_kl = 0.0
+    last_train_concept = float("nan")
+    save_history: List[Dict[str, Any]] = []
+    saved_step_ggufs: List[Path] = []
     last_save = time.time()
     t_loop = time.time()
     step = 0
     epoch = 0
     time_up = False
-    cur_lr = _quant_lr(0.0, float(args.lr))
+    nan_skips = 0
+    cur_lr = _quant_lr(0.0, float(args.lr), min_ratio=float(args.min_lr_ratio))
+    cur_ss = float(args.self_feed_prob)
+    ss_end = max(cur_ss, float(args.self_feed_end))
     sidecar.train(True)
 
     while step < total_steps and not time_up:
@@ -590,6 +659,9 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                 seq_ids = seq_ids.to(device)
             batch = _run_online_batch(seq_ids)
 
+            # Pass scheduled-sampling probability as a 0-D device tensor -> 0 XLA recompiles across ramp!
+            ss_tensor = torch.tensor(cur_ss, device=device, dtype=torch.float32)
+
             opt.zero_grad(set_to_none=True)
             out_s2 = sidecar.forward_train_from_cache(
                 batch,
@@ -601,19 +673,37 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                 router_weight=float(args.router_weight),
                 ar_draft_weight=ar_w,
                 ar_draft_steps=int(args.ar_draft_steps),
-                self_feed_prob=float(args.self_feed_prob),
+                self_feed_prob=ss_tensor,
+                feat_loss_weight=float(args.feat_loss_weight),
             )
             loss = out_s2["loss"]
             loss.backward()
 
-            if use_xla:
-                xm.reduce_gradients(opt)
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-                opt.step()
-                _xla_sync()
+            # Skip non-finite updates. A single NaN/Inf batch (e.g. a degenerate
+            # AR rollout or a router collapse) would otherwise poison every
+            # parameter for the rest of the run -- the earlier T4 sidecar run
+            # showed loss=nan from round 4 onward and never recovered.
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            grad_finite = bool(torch.isfinite(grad_norm).item()) if torch.is_tensor(grad_norm) else True
+            loss_finite = bool(torch.isfinite(loss.detach()).item())
+
+            if not (grad_finite and loss_finite):
+                opt.zero_grad(set_to_none=True)
+                nan_skips += 1
+                if is_master and nan_skips <= 20:
+                    print(
+                        f"  [SIDECAR-TPU WARN] Skipped non-finite step {step} "
+                        f"(loss_finite={loss_finite}, grad_finite={grad_finite}, total_skips={nan_skips})",
+                        flush=True,
+                    )
             else:
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-                opt.step()
+                if use_xla:
+                    xm.reduce_gradients(opt)
+                    torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                    opt.step()
+                    _xla_sync()
+                else:
+                    opt.step()
 
             step += 1
 
@@ -623,12 +713,17 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                 if is_master:
                     el = max(1e-3, time.time() - t_loop)
                     tps = (step * global_tok_step) / el
+                    tr_con = float(out_s2["concept_loss"].detach().cpu().item())
+                    if math.isfinite(tr_con):
+                        last_train_concept = tr_con
                     print(
-                        f"  [SIDECAR-TPU] step {step}/{total_steps} | lr={lr_now:.2e} | "
+                        f"  [SIDECAR-TPU] step {step}/{total_steps} | lr={lr_now:.2e} | ss={cur_ss:.2f} | "
                         f"loss={out_s2['loss'].detach().cpu().item():.4f} | "
                         f"ar_kl={out_s2['ar_kl_loss'].detach().cpu().item():.4f} | "
                         f"ar_acc={out_s2['ar_top1_acc'].detach().cpu().item():.4f} | "
-                        f"concept={out_s2['concept_loss'].detach().cpu().item():.4f} | "
+                        f"tree_acc={out_s2['ar_top3_acc'].detach().cpu().item():.4f} | "
+                        f"feat={out_s2['feat_loss'].detach().cpu().item():.4f} | "
+                        f"concept={tr_con:.4f} | "
                         f"speed={tps:,.0f} tok/s | elapsed_h={(time.time() - t0)/3600:.2f}",
                         flush=True,
                     )
@@ -650,10 +745,12 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                 need_save, time_up = _xla_sync_flags(
                     [local_need_save, local_time_up], device, use_xla, world_size
                 )
-                # Time-aware, chip-synchronized LR level: cosine cooldown completes exactly by the time guard.
+                # Time-aware, chip-synchronized LR & self-feed ramp: completes cleanly by the time guard.
                 elapsed_sync = _xla_max_scalar(now - t0, device, use_xla, world_size)
                 time_prog = (elapsed_sync / limit_sec) if math.isfinite(limit_sec) and limit_sec > 0 else 0.0
-                cur_lr = _quant_lr(max(float(step) / float(max(1, total_steps)), time_prog), float(args.lr))
+                overall_prog = min(1.0, max(0.0, max(float(step) / float(max(1, total_steps)), time_prog)))
+                cur_lr = _quant_lr(overall_prog, float(args.lr), min_ratio=float(args.min_lr_ratio))
+                cur_ss = float(args.self_feed_prob) + (ss_end - float(args.self_feed_prob)) * overall_prog
             else:
                 need_save = False
 
@@ -664,40 +761,113 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
                         xm.wait_device_ops()
                     xm.rendezvous("before_save")
                 if is_master:
-                    v_kl, v_acc, v_con = _eval_val()
-                    last_val_kl = v_kl
-                    score = -(v_con + v_kl) if concept_mode else v_acc
+                    v_kl, v_acc, v_tree_acc, v_con = _eval_val()
+                    if math.isfinite(v_kl):
+                        last_val_kl = v_kl
+                    eff_con = v_con if math.isfinite(v_con) else last_train_concept
+                    if concept_mode and math.isfinite(eff_con) and math.isfinite(v_kl):
+                        score = -(eff_con + v_kl)
+                    elif math.isfinite(v_kl):
+                        score = v_acc if not concept_mode else -v_kl
+                    else:
+                        score = v_acc
+                    best_val_tree_acc = max(best_val_tree_acc, v_tree_acc)
                     print(
-                        f"  [VAL step {step}] val_ar_kl={v_kl:.4f} | val_ar_acc={v_acc:.4f} | val_concept={v_con:.4f} "
-                        f"(best_acc={max(best_val_acc, v_acc):.4f}) | elapsed_h={(time.time()-t0)/3600:.2f}",
+                        f"  [VAL step {step}] val_ar_kl={v_kl:.4f} | val_ar_acc={v_acc:.4f} | "
+                        f"val_tree_acc={v_tree_acc:.4f} | val_concept={v_con:.4f} "
+                        f"(best_acc={max(best_val_acc, v_acc):.4f}, best_tree={best_val_tree_acc:.4f}) | "
+                        f"elapsed_h={(time.time()-t0)/3600:.2f}",
                         flush=True,
                     )
-                    if score >= best_score or not gguf_path.exists():
-                        best_score = max(best_score, score)
+                    if (math.isfinite(score) and score >= best_score) or not gguf_path.exists():
+                        if math.isfinite(score):
+                            best_score = max(best_score, score)
                         best_val_acc = max(best_val_acc, v_acc)
-                        cpu_sd = {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in sidecar.state_dict().items()}
-                        export_sc = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=SVDConceptTokenizer(sc_cfg, svd_proj=svd_proj))
-                        export_sc.load_state_dict(cpu_sd, strict=True)
-                        tmp_gguf = gguf_path.with_suffix(".gguf.tmp")
-                        info = export_sidecar_gguf(export_sc, tmp_gguf, quant=str(args.quant))
-                        tmp_gguf.replace(gguf_path)
-                        del export_sc, cpu_sd
-                        gc.collect()
-                        rep = {
-                            "step": step,
-                            "tokens_seen": step * global_tok_step,
-                            "world_size": world_size,
-                            "val_ar_kl": round(v_kl, 4),
-                            "val_ar_acc": round(v_acc, 4),
-                            "val_concept": round(v_con, 4),
-                            "best_val_ar_acc": round(best_val_acc, 4),
-                            "elapsed_h": round((time.time() - t0) / 3600.0, 3),
-                            "gguf_export": info,
-                        }
-                        report_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
-                        print(f"  [CHECKPOINT] Exported {gguf_path.name} ({info['size_mb']} MB, val_ar_acc={v_acc:.4f})", flush=True)
-                        _upload_hf_if_configured(gguf_path, str(args.hf_repo), str(args.stage_key))
-                        _upload_hf_if_configured(report_path, str(args.hf_repo), str(args.stage_key))
+                        improved = True
+                    else:
+                        best_val_acc = max(best_val_acc, v_acc)
+                        improved = False
+                    # ALWAYS export + upload at each save interval so a mid-session
+                    # TPU crash cannot discard hours of training. Also keep step-numbered
+                    # snapshots (last 3) and a separate `best` copy.
+                    cpu_sd = {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in sidecar.state_dict().items()}
+                    export_sc = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=SVDConceptTokenizer(sc_cfg, svd_proj=svd_proj))
+                    export_sc.load_state_dict(cpu_sd, strict=True)
+                    tmp_gguf = gguf_path.with_suffix(".gguf.tmp")
+                    info = export_sidecar_gguf(export_sc, tmp_gguf, quant=str(args.quant))
+                    tmp_gguf.replace(gguf_path)
+                    del export_sc, cpu_sd
+                    gc.collect()
+                    step_gguf = gguf_path.with_name(f"{gguf_path.stem.replace('.sidecar', '')}_step{step:06d}.sidecar.gguf")
+                    try:
+                        shutil.copy2(gguf_path, step_gguf)
+                        saved_step_ggufs.append(step_gguf)
+                        while len(saved_step_ggufs) > 3:
+                            old_p = saved_step_ggufs.pop(0)
+                            try:
+                                if old_p.exists() and old_p != gguf_path:
+                                    old_p.unlink()
+                            except OSError:
+                                pass
+                    except OSError:
+                        pass
+                    if improved:
+                        best_gguf = gguf_path.with_name(gguf_path.stem.replace(".sidecar", ".best.sidecar") + ".gguf")
+                        try:
+                            shutil.copy2(gguf_path, best_gguf)
+                        except OSError:
+                            pass
+                    def _jfloat(x: float) -> Optional[float]:
+                        return round(float(x), 4) if math.isfinite(x) else None
+
+                    step_entry = {
+                        "step": step,
+                        "tokens_seen": step * global_tok_step,
+                        "val_ar_kl": _jfloat(v_kl),
+                        "val_ar_acc": _jfloat(v_acc),
+                        "val_tree_acc": _jfloat(v_tree_acc),
+                        "val_concept": _jfloat(v_con),
+                        "train_concept": _jfloat(last_train_concept),
+                        "elapsed_h": round((time.time() - t0) / 3600.0, 3),
+                        "improved": improved,
+                    }
+                    save_history.append(step_entry)
+                    rep = {
+                        "step": step,
+                        "tokens_seen": step * global_tok_step,
+                        "world_size": world_size,
+                        "sidecar_arch": {
+                            "hidden_size": sc_cfg.sidecar_hidden_size,
+                            "layers": sc_cfg.sidecar_layers,
+                            "swa_layers": list(sc_cfg.swa_layers),
+                            "swa_window": sc_cfg.swa_window,
+                            "use_gated_align": sc_cfg.use_gated_align,
+                            "top_k": eff_topk,
+                        },
+                        "val_ar_kl": _jfloat(v_kl),
+                        "val_ar_acc": _jfloat(v_acc),
+                        "val_tree_acc": _jfloat(v_tree_acc),
+                        "val_concept": _jfloat(v_con),
+                        "train_concept": _jfloat(last_train_concept),
+                        "best_val_ar_acc": _jfloat(best_val_acc),
+                        "best_val_tree_acc": _jfloat(best_val_tree_acc),
+                        "elapsed_h": round((time.time() - t0) / 3600.0, 3),
+                        "gguf_export": info,
+                        "history": save_history[-50:],
+                    }
+                    report_path.write_text(json.dumps(rep, indent=2, allow_nan=False), encoding="utf-8")
+                    print(
+                        f"  [CHECKPOINT] Exported {gguf_path.name} + {step_gguf.name} "
+                        f"({info['size_mb']} MB, step={step}, val_ar_acc={v_acc:.4f}, val_tree_acc={v_tree_acc:.4f}, improved={improved})",
+                        flush=True,
+                    )
+                    _upload_hf_if_configured(gguf_path, str(args.hf_repo), str(args.stage_key))
+                    _upload_hf_if_configured(report_path, str(args.hf_repo), str(args.stage_key))
+                    if improved:
+                        try:
+                            _upload_hf_if_configured(best_gguf, str(args.hf_repo), str(args.stage_key))
+                        except Exception:
+                            pass
                     last_save = time.time()
                 if use_xla:
                     xm.rendezvous("after_save")
@@ -709,20 +879,26 @@ def _tpu_worker(index: int, args_dict: Dict[str, Any]) -> None:
     if is_master:
         print(
             f"[SIDECAR-TPU DONE] step={step} | best_val_ar_acc={best_val_acc:.4f} | "
-            f"last_val_ar_kl={last_val_kl:.4f} | gguf={gguf_path}",
+            f"best_val_tree_acc={best_val_tree_acc:.4f} | last_val_ar_kl={last_val_kl:.4f} | gguf={gguf_path}",
             flush=True,
         )
 
 
 def build_argparser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="8-Chip Kaggle TPU v5e-8 Path A CNCM-DeltaNet Sidecar Trainer")
+    ap = argparse.ArgumentParser(description="8-Chip Kaggle TPU v5e-8 Path A Super-Sidecar v2 Trainer")
     ap.add_argument("--donor", type=str, default="HuggingFaceTB/SmolLM2-360M-Instruct")
     ap.add_argument("--chunk-size", type=int, default=16)
     ap.add_argument("--prefix-len", type=int, default=64)
     ap.add_argument("--sidecar-layers", type=int, default=4)
-    ap.add_argument("--top-k", type=int, default=16)
+    ap.add_argument("--sidecar-hidden-size", type=int, default=0, help="0 = auto width (768 for <=1B, 1024 for >1B in super-arch)")
+    ap.add_argument("--swa-window", type=int, default=64, help="Sliding-window size for the 3:1 hybrid GQA layer")
+    ap.add_argument("--super-arch", action="store_true", default=True, help="Enable 5-part Super-Sidecar v2 architecture (default: on)")
+    ap.add_argument("--legacy-arch", action="store_true", help="Disable Super-Sidecar v2 and use legacy 512-dim pure-DeltaNet")
+    ap.add_argument("--top-k", type=int, default=32, help="Top-K sparse-tail KL distillation width")
     ap.add_argument("--ar-draft-steps", type=int, default=6)
-    ap.add_argument("--self-feed-prob", type=float, default=0.15)
+    ap.add_argument("--self-feed-prob", type=float, default=0.15, help="Initial EAGLE-3 scheduled-sampling probability")
+    ap.add_argument("--self-feed-end", type=float, default=0.45, help="Final EAGLE-3 scheduled-sampling probability")
+    ap.add_argument("--feat-loss-weight", type=float, default=0.25, help="EAGLE-3 / HASS hidden tap feature consistency loss weight")
     ap.add_argument("--router-weight", type=float, default=0.15)
     ap.add_argument("--concept-weight", type=float, default=0.0, help="Concept (M-RFSQ code) loss weight; >0 trains the concept head")
     ap.add_argument("--kl-weight", type=float, default=0.0, help="Finest-level concept KL weight")
@@ -732,9 +908,10 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--stage1-batch-size", type=int, default=32, help="Stage 1 per-chip batch size (each sequence yields several chunks)")
     ap.add_argument("--stage1-lr", type=float, default=2.0e-3)
     ap.add_argument("--cpu-bf16", action="store_true", help="Emulate the TPU BF16 dtype layout on CPU (testing only)")
-    ap.add_argument("--batch-size", type=int, default=32, help="Per-chip batch size (32 x 8 chips = 256 global)")
+    ap.add_argument("--batch-size", type=int, default=0, help="Per-chip batch size (0 = auto: 32 for <=1B, 16 for 1.7B, 8 for 4B)")
     ap.add_argument("--steps", type=int, default=120000)
-    ap.add_argument("--lr", type=float, default=1.2e-4)
+    ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.20, help="Cosine floor ratio (0.20 prevents early saturation across multi-session runs)")
     ap.add_argument("--weight-decay", type=float, default=0.05)
     ap.add_argument("--target-tokens", type=int, default=100_000_000)
     ap.add_argument("--log-every", type=int, default=100)
@@ -746,7 +923,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--data-dir", type=str, default="/tmp/sidecar_tpu_data")
     ap.add_argument("--out-dir", type=str, default="/kaggle/working/sidecar_tpu_out")
     ap.add_argument("--hf-repo", type=str, default="ctx0akib/ctx0an")
-    ap.add_argument("--stage-key", type=str, default="path_a_v7_tpu")
+    ap.add_argument("--stage-key", type=str, default="path_a_v9_super_tpu")
     ap.add_argument("--rebuild-data", action="store_true")
     ap.add_argument("--force-cpu", action="store_true")
     ap.add_argument("--smoke", action="store_true")
@@ -772,12 +949,25 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # Pre-cache donor weights + build memmaps ONCE in main process before xmp.spawn (zero worker races!)
     if args.smoke:
         vocab_size = 512
+        if int(args.batch_size) <= 0:
+            args.batch_size = 4
     else:
         donor_pre, _ = load_universal_donor(str(args.donor), dtype=torch.bfloat16, verify_parity=False)
         vocab_size = donor_pre.cfg.vocab_size
+        h_don = donor_pre.cfg.hidden_size
         del donor_pre
         gc.collect()
-        print(f"[TPU PRECACHE] Donor {args.donor} cached locally (vocab={vocab_size})", flush=True)
+        if int(args.batch_size) <= 0:
+            if h_don > 2048:
+                args.batch_size = 8
+            elif h_don > 1280:
+                args.batch_size = 16
+            else:
+                args.batch_size = 32
+        print(
+            f"[TPU PRECACHE] Donor {args.donor} cached locally (vocab={vocab_size}, batch_size/chip={args.batch_size})",
+            flush=True,
+        )
 
     _prepare_tpu_corpus(args, Path(args.data_dir), vocab_size=vocab_size)
 

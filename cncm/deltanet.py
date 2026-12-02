@@ -40,30 +40,60 @@ from cncm.layers import (
     RMSNorm,
     RotaryEmbedding,
     SwiGLU,
+    _bool_to_additive_mask,
     apply_rotary_pos_emb,
     make_linear,
+    repeat_kv,
+    scaled_dot_product_attn_4d,
 )
 
 
 @dataclass
 class DeltaNetLayerState:
-    """Fixed-size O(1) recurrent + short-conv state for a single CNCM-DeltaNet layer."""
+    """Fixed-size O(1) layer state for CNCM-DeltaNet (or rolling SWA-GQA KV window)."""
 
-    recurrent_state: torch.Tensor  # [B, H, d_k, d_v], float32
-    conv_state: torch.Tensor       # [B, C_qkv, 3], float32
+    recurrent_state: torch.Tensor  # [B, H, d_k, d_v] (DeltaNet) or [B, H_kv, W, D] (SWA k_cache)
+    conv_state: torch.Tensor       # [B, C_qkv, 3] (DeltaNet) or [B, H_kv, W, D] (SWA v_cache)
     seen_tokens: int = 0
+    valid_mask: Optional[torch.Tensor] = None  # [B, W] bool mask for rolling SWA window
 
     def clone(self) -> "DeltaNetLayerState":
         return DeltaNetLayerState(
             recurrent_state=self.recurrent_state.clone(),
             conv_state=self.conv_state.clone(),
             seen_tokens=int(self.seen_tokens),
+            valid_mask=self.valid_mask.clone() if self.valid_mask is not None else None,
         )
 
     def nbytes(self) -> int:
-        return (
+        base = (
             self.recurrent_state.numel() * self.recurrent_state.element_size()
             + self.conv_state.numel() * self.conv_state.element_size()
+        )
+        if self.valid_mask is not None:
+            base += self.valid_mask.numel() * self.valid_mask.element_size()
+        return base
+
+    def expand_batch(self, repeats: int) -> "DeltaNetLayerState":
+        """Replicate batch-1 state across `repeats` draft tree branches."""
+        r = int(repeats)
+        return DeltaNetLayerState(
+            recurrent_state=self.recurrent_state.expand(r, -1, -1, -1).contiguous(),
+            conv_state=self.conv_state.expand(r, -1, -1).contiguous()
+            if self.conv_state.ndim == 3
+            else self.conv_state.expand(r, -1, -1, -1).contiguous(),
+            seen_tokens=int(self.seen_tokens),
+            valid_mask=self.valid_mask.expand(r, -1).contiguous() if self.valid_mask is not None else None,
+        )
+
+    def select_batch(self, indices: torch.Tensor) -> "DeltaNetLayerState":
+        """Select active draft tree branches along batch dimension `0`."""
+        idx = indices.to(device=self.recurrent_state.device, dtype=torch.long)
+        return DeltaNetLayerState(
+            recurrent_state=self.recurrent_state.index_select(0, idx),
+            conv_state=self.conv_state.index_select(0, idx),
+            seen_tokens=int(self.seen_tokens),
+            valid_mask=self.valid_mask.index_select(0, idx) if self.valid_mask is not None else None,
         )
 
 
@@ -626,6 +656,286 @@ class CNCMDeltaNetBlock(nn.Module):
             weight_bits=weight_bits,
             act_bits=act_bits,
         )
+
+    def forward_phase_a_prefix(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        state: Optional[DeltaNetLayerState] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        update_state: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[DeltaNetLayerState]]:
+        h_attn, next_state = self.attn.forward_phase_a_prefix(
+            self.attn_norm(x),
+            cos=cos,
+            sin=sin,
+            state=state,
+            attention_mask=attention_mask,
+            update_state=update_state,
+        )
+        x = x + h_attn
+        x = x + self.mlp(self.ffn_norm(x))
+        return x, next_state
+
+    def forward_phase_b_targets(
+        self,
+        x_targets: torch.Tensor,
+        cos_targets: torch.Tensor,
+        sin_targets: torch.Tensor,
+        prefix_state: DeltaNetLayerState,
+        level_lengths: Sequence[int],
+    ) -> torch.Tensor:
+        h_attn = self.attn.forward_phase_b_targets(
+            self.attn_norm(x_targets),
+            cos_targets=cos_targets,
+            sin_targets=sin_targets,
+            prefix_state=prefix_state,
+            level_lengths=level_lengths,
+        )
+        x_targets = x_targets + h_attn
+        x_targets = x_targets + self.mlp(self.ffn_norm(x_targets))
+        return x_targets
+
+
+class SidecarSlidingWindowAttention(nn.Module):
+    """Fixed-Shape Rolling Sliding-Window GQA (`O(1)` `<200 KB` KV, TPU/XLA static-shape safe).
+
+    Used as the exact-recall anchor layer (`3:1` DeltaNet : SWA-GQA) inside Super-Sidecar v2
+    while obeying the identical Dual-Phase Read-Only `DeltaNetLayerState` contract.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: Optional[int] = None,
+        window_size: int = 64,
+        head_dim: Optional[int] = None,
+        rms_norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim) if head_dim is not None else (self.hidden_size // self.num_heads)
+        if self.head_dim % 2 != 0:
+            raise ValueError(f"SidecarSlidingWindowAttention head_dim ({self.head_dim}) must be even for RoPE")
+        kv_h = int(num_kv_heads) if (num_kv_heads is not None and int(num_kv_heads) > 0) else self.num_heads
+        while self.num_heads % kv_h != 0 and kv_h > 1:
+            kv_h -= 1
+        self.num_kv_heads = max(1, kv_h)
+        self.num_kv_groups = self.num_heads // self.num_kv_heads
+        self.inner_dim = self.num_heads * self.head_dim
+        self.kv_dim = self.num_kv_heads * self.head_dim
+        self.window_size = max(4, int(window_size))
+
+        self.q_proj = nn.Linear(self.hidden_size, self.inner_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+
+        self.g_proj = nn.Linear(self.hidden_size, self.inner_dim, bias=False)
+        self.o_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.o_proj = nn.Linear(self.inner_dim, self.hidden_size, bias=False)
+
+    def init_state(self, batch_size: int, device: torch.device) -> DeltaNetLayerState:
+        return DeltaNetLayerState(
+            recurrent_state=torch.zeros(
+                (batch_size, self.num_kv_heads, self.window_size, self.head_dim),
+                device=device,
+                dtype=torch.float32,
+            ),
+            conv_state=torch.zeros(
+                (batch_size, self.num_kv_heads, self.window_size, self.head_dim),
+                device=device,
+                dtype=torch.float32,
+            ),
+            seen_tokens=0,
+            valid_mask=torch.zeros((batch_size, self.window_size), device=device, dtype=torch.bool),
+        )
+
+    def forward_phase_a_prefix(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        state: Optional[DeltaNetLayerState] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        update_state: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[DeltaNetLayerState]]:
+        """Phase A: Fixed-window `[W]` causal GQA with static `[B, H_kv, W, D]` state update."""
+        bsz, seq_len, _ = x.shape
+        if seq_len == 0:
+            st = state if state is not None else (self.init_state(bsz, x.device) if update_state else None)
+            return x, st
+
+        w = self.window_size
+        q = self.q_norm(self.q_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim))
+        k = self.k_norm(self.k_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim))
+        v = self.v_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+
+        q_t = q.transpose(1, 2)  # [B, H, M, D]
+        k_t = k.transpose(1, 2)  # [B, H_kv, M, D]
+        v_t = v.transpose(1, 2)  # [B, H_kv, M, D]
+
+        if state is not None and state.valid_mask is not None:
+            k_past = state.recurrent_state.to(device=x.device, dtype=x.dtype)
+            v_past = state.conv_state.to(device=x.device, dtype=x.dtype)
+            valid_past = state.valid_mask.to(device=x.device, dtype=torch.bool)
+        else:
+            k_past = k_t.new_zeros((bsz, self.num_kv_heads, w, self.head_dim))
+            v_past = v_t.new_zeros((bsz, self.num_kv_heads, w, self.head_dim))
+            valid_past = torch.zeros((bsz, w), device=x.device, dtype=torch.bool)
+
+        if attention_mask is not None:
+            valid_new = attention_mask.to(device=x.device, dtype=torch.bool)
+        else:
+            valid_new = torch.ones((bsz, seq_len), device=x.device, dtype=torch.bool)
+
+        k_cat = torch.cat([k_past, k_t], dim=2)          # [B, H_kv, W + M, D]
+        v_cat = torch.cat([v_past, v_t], dim=2)          # [B, H_kv, W + M, D]
+        valid_cat = torch.cat([valid_past, valid_new], dim=1)  # [B, W + M]
+
+        m_idx = torch.arange(seq_len, device=x.device, dtype=torch.long).unsqueeze(1)      # [M, 1]
+        c_idx = torch.arange(w + seq_len, device=x.device, dtype=torch.long).unsqueeze(0)  # [1, W + M]
+        win_causal = (c_idx <= (w + m_idx)) & (c_idx > m_idx)  # [M, W + M]: trailing W valid keys
+        allowed = win_causal.unsqueeze(0).unsqueeze(0) & valid_cat[:, None, None, :]
+        self_cols = w + torch.arange(seq_len, device=x.device, dtype=torch.long)
+        mask_4d = _bool_to_additive_mask(allowed, dtype=x.dtype, self_col_indices=self_cols)
+
+        k_rep = repeat_kv(k_cat, self.num_kv_groups)
+        v_rep = repeat_kv(v_cat, self.num_kv_groups)
+        out_h = scaled_dot_product_attn_4d(q_t, k_rep, v_rep, attn_mask=mask_4d, dropout_p=0.0)
+        if attention_mask is not None:
+            out_h = out_h * valid_new.to(dtype=out_h.dtype).view(bsz, 1, seq_len, 1)
+
+        out_bshd = self.o_norm(out_h.transpose(1, 2))
+        gate = F.silu(self.g_proj(x)).view(bsz, seq_len, self.num_heads, self.head_dim)
+        out = self.o_proj((out_bshd * gate).reshape(bsz, seq_len, self.inner_dim))
+
+        next_state: Optional[DeltaNetLayerState] = None
+        if update_state:
+            prev_seen = state.seen_tokens if state is not None else 0
+            if attention_mask is None:
+                next_k = k_cat[:, :, -w:, :].detach().float().contiguous()
+                next_v = v_cat[:, :, -w:, :].detach().float().contiguous()
+                next_valid = valid_cat[:, -w:].detach().contiguous()
+                added = seq_len
+            else:
+                k_buf = k_past.float().clone()
+                v_buf = v_past.float().clone()
+                m_buf = valid_past.clone()
+                k_f = k_t.float()
+                v_f = v_t.float()
+                for t in range(seq_len):
+                    vt = valid_new[:, t]
+                    vt_kv = vt.view(bsz, 1, 1, 1)
+                    vt_m = vt.view(bsz, 1)
+                    k_shift = torch.cat([k_buf[:, :, 1:, :], k_f[:, :, t : t + 1, :]], dim=2)
+                    v_shift = torch.cat([v_buf[:, :, 1:, :], v_f[:, :, t : t + 1, :]], dim=2)
+                    m_shift = torch.cat([m_buf[:, 1:], vt_m], dim=1)
+                    k_buf = torch.where(vt_kv, k_shift, k_buf)
+                    v_buf = torch.where(vt_kv, v_shift, v_buf)
+                    m_buf = torch.where(vt_m, m_shift, m_buf)
+                next_k = k_buf.detach().contiguous()
+                next_v = v_buf.detach().contiguous()
+                next_valid = m_buf.detach().contiguous()
+                added = int(valid_new.to(torch.long).sum(dim=-1).max().item())
+            next_state = DeltaNetLayerState(
+                recurrent_state=next_k,
+                conv_state=next_v,
+                seen_tokens=prev_seen + added,
+                valid_mask=next_valid,
+            )
+        return out, next_state
+
+    def forward_phase_b_targets(
+        self,
+        x_targets: torch.Tensor,
+        cos_targets: torch.Tensor,
+        sin_targets: torch.Tensor,
+        prefix_state: DeltaNetLayerState,
+        level_lengths: Sequence[int],
+    ) -> torch.Tensor:
+        """Phase B: Read-only rolling prefix KV query + isolated `l_k x l_k` bidirectional mixing."""
+        bsz, total_t, _ = x_targets.shape
+        if total_t == 0:
+            return x_targets
+
+        w = self.window_size
+        q = self.q_norm(self.q_proj(x_targets).view(bsz, total_t, self.num_heads, self.head_dim))
+        k = self.k_norm(self.k_proj(x_targets).view(bsz, total_t, self.num_kv_heads, self.head_dim))
+        v = self.v_proj(x_targets).view(bsz, total_t, self.num_kv_heads, self.head_dim)
+        q, k = apply_rotary_pos_emb(q, k, cos_targets, sin_targets)
+
+        q_t = q.transpose(1, 2)
+        k_t = k.transpose(1, 2)
+        v_t = v.transpose(1, 2)
+
+        k_past = prefix_state.recurrent_state.to(device=x_targets.device, dtype=x_targets.dtype)
+        v_past = prefix_state.conv_state.to(device=x_targets.device, dtype=x_targets.dtype)
+        valid_past = (
+            prefix_state.valid_mask.to(device=x_targets.device, dtype=torch.bool)
+            if prefix_state.valid_mask is not None
+            else torch.ones((bsz, w), device=x_targets.device, dtype=torch.bool)
+        )
+
+        seg_outs: List[torch.Tensor] = []
+        offset = 0
+        for l_k in level_lengths:
+            q_seg = q_t[:, :, offset : offset + l_k, :]
+            k_seg = torch.cat([k_past, k_t[:, :, offset : offset + l_k, :]], dim=2)
+            v_seg = torch.cat([v_past, v_t[:, :, offset : offset + l_k, :]], dim=2)
+            tgt_valid = torch.ones((bsz, l_k), device=x_targets.device, dtype=torch.bool)
+            kv_valid = torch.cat([valid_past, tgt_valid], dim=1)  # [B, W + l_k]
+            allowed = kv_valid[:, None, None, :].expand(bsz, 1, l_k, w + l_k)
+            self_cols = w + torch.arange(l_k, device=x_targets.device, dtype=torch.long)
+            mask_4d = _bool_to_additive_mask(allowed, dtype=x_targets.dtype, self_col_indices=self_cols)
+
+            seg_outs.append(
+                scaled_dot_product_attn_4d(
+                    q_seg,
+                    repeat_kv(k_seg, self.num_kv_groups),
+                    repeat_kv(v_seg, self.num_kv_groups),
+                    attn_mask=mask_4d,
+                    dropout_p=0.0,
+                )
+            )
+            offset += l_k
+
+        out_h = torch.cat(seg_outs, dim=2) if len(seg_outs) > 1 else seg_outs[0]
+        out_bshd = self.o_norm(out_h.transpose(1, 2))
+        gate = F.silu(self.g_proj(x_targets)).view(bsz, total_t, self.num_heads, self.head_dim)
+        return self.o_proj((out_bshd * gate).reshape(bsz, total_t, self.inner_dim))
+
+
+class SidecarSlidingWindowBlock(nn.Module):
+    """Pre-RMSNorm `SidecarSlidingWindowAttention` + Pre-RMSNorm `SwiGLU` block."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        intermediate_size: int,
+        num_kv_heads: Optional[int] = None,
+        window_size: int = 64,
+        head_dim: Optional[int] = None,
+        rms_norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.attn_norm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.ffn_norm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.attn = SidecarSlidingWindowAttention(
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            window_size=window_size,
+            head_dim=head_dim,
+            rms_norm_eps=rms_norm_eps,
+        )
+        self.mlp = SwiGLU(hidden_size=hidden_size, intermediate_size=intermediate_size)
 
     def forward_phase_a_prefix(
         self,

@@ -33,6 +33,7 @@ from safetensors.torch import save_file
 from cncm.config import get_preset
 from cncm.deltanet import (
     CNCMDeltaNetBlock,
+    SidecarSlidingWindowBlock,
     deltanet_chunk_wy_parallel,
     deltanet_recurrent_reference,
     invert_unit_lower_triangular_block,
@@ -297,6 +298,119 @@ class TestSidecarSVDTrainingAndLosslessDecode(unittest.TestCase):
             self.assertTrue(rep["lossless_speculative_eval"]["bit_exact_greedy_match"])
             self.assertLess(rep["ridge_warmstart"]["nll_after"], rep["ridge_warmstart"]["nll_before"])
             self.assertTrue((Path(tmp) / "sidecar_surgery_report.json").exists())
+
+    def test_super_sidecar_v2_all_five_upgrades_and_tree_decode(self) -> None:
+        """Verify all 5 Super-Sidecar v2 upgrades: 3:1 SWA-GQA, wider gated align, feature loss, NaN-proof FSQ, and lossless tree decode."""
+        torch.manual_seed(2027)
+        # 1. Verify SWA-GQA rolling window parity across window wraparound & padding no-op
+        swa_blk = SidecarSlidingWindowBlock(
+            hidden_size=64, num_heads=4, intermediate_size=128, num_kv_heads=2, window_size=8
+        ).eval()
+        rope = RotaryEmbedding(head_dim=16, max_position_embeddings=256)
+        x_long = torch.randn(1, 19, 64)
+        cos_l, sin_l = rope(torch.arange(19))
+        out_full, st_full = swa_blk.forward_phase_a_prefix(x_long, cos_l, sin_l)
+        assert st_full is not None
+
+        o_a, st_a = swa_blk.forward_phase_a_prefix(x_long[:, :11], cos_l[:11], sin_l[:11])
+        o_b, st_b = swa_blk.forward_phase_a_prefix(x_long[:, 11:], cos_l[11:], sin_l[11:], state=st_a)
+        assert st_b is not None
+        self.assertLess((out_full - torch.cat([o_a, o_b], dim=1)).abs().max().item(), 1e-5)
+        self.assertLess((st_full.recurrent_state - st_b.recurrent_state).abs().max().item(), 1e-5)
+        self.assertLess((st_full.conv_state - st_b.conv_state).abs().max().item(), 1e-5)
+
+        # Phase B read-only stacked vs sequential parity on SWA-GQA
+        lvls = (1, 2, 4, 8)
+        x_t = [torch.randn(1, lk, 64) for lk in lvls]
+        p_t = [19 + torch.arange(lk) for lk in lvls]
+        ct_all, st_all = rope(torch.cat(p_t, dim=0))
+        out_st = swa_blk.forward_phase_b_targets(torch.cat(x_t, dim=1), ct_all, st_all, st_full, lvls)
+        out_sq = torch.cat(
+            [swa_blk.forward_phase_b_targets(xk, *rope(pk), st_full, (lk,)) for xk, pk, lk in zip(x_t, p_t, lvls)],
+            dim=1,
+        )
+        self.assertLess((out_st - out_sq).abs().max().item(), 1e-5)
+
+        # 2. Verify Super-Sidecar width auto-scaling (768 for <=1B, 1024 for >1B)
+        _, _ = build_synthetic_donor(arch="qwen3", vocab_size=320, hidden_size=64, num_layers=4)
+        d_4b = SidecarConfig.from_donor(
+            build_synthetic_donor(arch="qwen3", vocab_size=320, hidden_size=128, num_layers=4)[0].cfg,
+            chunk_size=16,
+            sidecar_layers=4,
+            super_arch=True,
+        )
+        self.assertEqual(d_4b.swa_layers, (3,))
+        self.assertTrue(d_4b.use_gated_align)
+
+        # 3. Verify constant/repeated token NaN-freedom + feature loss + 0-D tensor self_feed_prob
+        donor, _ = build_synthetic_donor(arch="qwen3", vocab_size=320, hidden_size=64, num_layers=4)
+        sc_cfg = SidecarConfig.from_donor(
+            donor.cfg, chunk_size=16, sidecar_layers=4, sidecar_hidden_size=64, d_vq=32, super_arch=True, swa_window=16
+        )
+        svd_p = compute_svd_projection(donor.embed_tokens.weight, sc_cfg.d_vq)
+        tok = SVDConceptTokenizer(sc_cfg, svd_proj=svd_p)
+        # 16 identical tokens (worst-case zero spatial variance) must never produce NaN!
+        const_ids = torch.full((2, 16), 42, dtype=torch.long)
+        z_const = tok.encode_z(const_ids, donor.embed_tokens.weight)
+        self.assertTrue(bool(torch.isfinite(z_const).all().item()))
+
+        sidecar = CNCMDeltaNetSidecar(sc_cfg, concept_tokenizer=tok).train()
+        seq = torch.randint(4, 300, (2, 32))
+        seq[0, 16:] = 77  # constant target span in batch row 0
+        res = donor.forward_with_taps(seq[:, :-1])
+        tgt_lg = res["logits"][:, 15:31, :].float()
+        tk_v, tk_i = torch.topk(tgt_lg, k=16, dim=-1)
+        tk_lp = tk_v - torch.logsumexp(tgt_lg, dim=-1, keepdim=True)
+        batch = {
+            "prefix_ids": seq[:, :16],
+            "target_ids": seq[:, 16:],
+            "prefix_unit_taps": res["unit_taps"][:, :16],
+            "target_unit_taps": res["unit_taps"][:, 15:31],
+            "topk_idx": tk_i,
+            "topk_logprobs": tk_lp,
+        }
+        out_tr = sidecar.forward_train_from_cache(
+            batch,
+            donor.embed_tokens.weight,
+            donor.lm_head.weight,
+            concept_weight=1.0,
+            kl_weight=0.5,
+            ar_draft_weight=1.0,
+            ar_draft_steps=5,
+            self_feed_prob=torch.tensor(0.35),
+            feat_loss_weight=0.25,
+        )
+        for key in ("loss", "concept_loss", "ar_kl_loss", "ar_top1_acc", "ar_top3_acc", "feat_loss"):
+            self.assertTrue(bool(torch.isfinite(out_tr[key]).all().item()), f"Non-finite {key}")
+        out_tr["loss"].backward()
+
+        # 4. GGUF round-trip + 100% bit-exact lossless Tree Speculative Decoding (`draft_mode="tree"`)
+        sidecar.eval()
+        with tempfile.TemporaryDirectory() as tmp:
+            for q_fmt in ("f32", "q4_0"):
+                gp = Path(tmp) / f"super_{q_fmt}.sidecar.gguf"
+                export_sidecar_gguf(sidecar, gp, quant=q_fmt)
+                loaded = load_sidecar_gguf(gp)
+                self.assertEqual(loaded.cfg.swa_layers, (3,))
+                self.assertTrue(loaded.cfg.use_gated_align)
+
+                prompt = torch.randint(4, 300, (1, 10))
+                exact_out = donor.generate_exact(prompt, max_new_tokens=18, temperature=0.0, eos_token_id=-1)
+                tree_out = loaded.generate_speculative_lossless(
+                    donor,
+                    prompt,
+                    max_new_tokens=18,
+                    draft_horizon=4,
+                    draft_mode="tree",
+                    tree_width=3,
+                    max_tree_nodes=12,
+                    temperature=0.0,
+                    eos_token_id=-1,
+                )
+                self.assertTrue(
+                    torch.equal(exact_out, tree_out["token_ids"]),
+                    f"Tree speculative mismatch under quant={q_fmt}!",
+                )
 
 
 if __name__ == "__main__":

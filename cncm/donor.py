@@ -274,6 +274,7 @@ class FrozenDonorRunner(nn.Module):
         use_cache: bool = False,
         quantize_kv: bool = False,
         position_ids: Optional[torch.Tensor] = None,
+        custom_attn_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Run frozen donor forward and capture unit-RMS-normalized `tap_layers` hidden states."""
         bsz, q_len = input_ids.shape
@@ -291,28 +292,32 @@ class FrozenDonorRunner(nn.Module):
             pos_ids = position_ids.to(device=device, dtype=torch.long)
         cos, sin = self.rope(pos_ids, dtype=h.dtype)
 
-        full_mask = build_causal_mask(
-            q_len=q_len,
-            kv_len=kv_len,
-            past_len=past_len,
-            batch_size=bsz,
-            key_padding_mask=attention_mask,
-            device=device,
-            dtype=h.dtype,
-        )
-        swa_mask: Optional[torch.Tensor] = None
-        if self.cfg.sliding_window is not None and self.cfg.sliding_window > 0:
-            swa_mask = build_sliding_window_causal_mask(
+        if custom_attn_mask is not None:
+            full_mask = custom_attn_mask.to(device=device, dtype=h.dtype)
+            swa_mask: Optional[torch.Tensor] = None
+        else:
+            full_mask = build_causal_mask(
                 q_len=q_len,
                 kv_len=kv_len,
                 past_len=past_len,
                 batch_size=bsz,
-                sliding_window=self.cfg.sliding_window,
-                sink_tokens=0,
                 key_padding_mask=attention_mask,
                 device=device,
                 dtype=h.dtype,
             )
+            swa_mask = None
+            if self.cfg.sliding_window is not None and self.cfg.sliding_window > 0:
+                swa_mask = build_sliding_window_causal_mask(
+                    q_len=q_len,
+                    kv_len=kv_len,
+                    past_len=past_len,
+                    batch_size=bsz,
+                    sliding_window=self.cfg.sliding_window,
+                    sink_tokens=0,
+                    key_padding_mask=attention_mask,
+                    device=device,
+                    dtype=h.dtype,
+                )
 
         tap_set = set(self.cfg.tap_layers)
         captured: Dict[int, torch.Tensor] = {}
